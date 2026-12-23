@@ -639,6 +639,50 @@ static int __fastcall HookMarkerUpdate(BYTE* me,void* edx){
   padd(P_UPDATE,t0);
   return g_origMarkerUpdate(me,edx);
 }
+/* Profile=2: time every call the marker builder makes, to find where its time goes. */
+#define NSITE 21
+static Perf g_site[NSITE];
+static void sadd(int i,long long t0){ long long d=pnow()-t0; Perf* p=&g_site[i]; p->n++; p->tot+=d; if(d>p->max) p->max=d; }
+static int __fastcall S0(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x6F0F00)(c,e,a0); sadd(0,t); return r; }
+static int __fastcall S1(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x6F0F00)(c,e,a0); sadd(1,t); return r; }
+static int __fastcall S2(void* c,void* e){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*))0x6BF330)(c,e); sadd(2,t); return r; }
+static int __fastcall S3(void* c,void* e){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*))0x6C2D80)(c,e); sadd(3,t); return r; }
+static int __fastcall S4(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0xAC54C0)(c,e,a0); sadd(4,t); return r; }
+static int __fastcall S5(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x6E3A40)(c,e,a0); sadd(5,t); return r; }
+static int __fastcall S6(void* c,void* e){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*))0x6E0520)(c,e); sadd(6,t); return r; }
+static int __fastcall S7(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x688F60)(c,e,a0); sadd(7,t); return r; }
+static int __fastcall S8(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x68F190)(c,e,a0); sadd(8,t); return r; }
+static int __fastcall S9(void* c,void* e,int a0,int a1){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int))0x643B40)(c,e,a0,a1); sadd(9,t); return r; }
+static int __fastcall S10(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x643C10)(c,e,a0); sadd(10,t); return r; }
+static int __fastcall S11(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0xF5E285)(c,e,a0); sadd(11,t); return r; }
+static int __fastcall S12(void* c,void* e,int a0,int a1,int a2){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int,int))0x6F0B60)(c,e,a0,a1,a2); sadd(12,t); return r; }
+static int __fastcall S13(void* c,void* e){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*))0x6402E0)(c,e); sadd(13,t); return r; }
+static int __fastcall S14(void* c,void* e,int a0,int a1,int a2){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int,int))0x6ECA10)(c,e,a0,a1,a2); sadd(14,t); return r; }
+static int __fastcall S15(void* c,void* e){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*))0x6E0430)(c,e); sadd(15,t); return r; }
+static int __fastcall S16(void* c,void* e,int a0,int a1){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int))0x6E56F0)(c,e,a0,a1); sadd(16,t); return r; }
+static int __fastcall S17(void* c,void* e,int a0){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int))0x53C020)(c,e,a0); sadd(17,t); return r; }
+static int __fastcall S18(void* c,void* e,int a0,int a1){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int))0x6E58A0)(c,e,a0,a1); sadd(18,t); return r; }
+static int __fastcall S19(void* c,void* e,int a0,int a1){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int))0x723E50)(c,e,a0,a1); sadd(19,t); return r; }
+static int __fastcall S20(void* c,void* e,int a0,int a1,int a2,int a3,int a4,int a5){ long long t=pnow(); int r=((int(__fastcall*)(void*,void*,int,int,int,int,int,int))0x793350)(c,e,a0,a1,a2,a3,a4,a5); sadd(20,t); return r; }
+static const struct { unsigned site, target; void* fn; } kSites[NSITE]={{0x74A61F,0x6F0F00,(void*)S0},{0x74A639,0x6F0F00,(void*)S1},{0x74A655,0x6BF330,(void*)S2},{0x74A65C,0x6C2D80,(void*)S3},{0x74A702,0xAC54C0,(void*)S4},{0x74A72B,0x6E3A40,(void*)S5},{0x74A77A,0x6E0520,(void*)S6},{0x74A7B6,0x688F60,(void*)S7},{0x74A7D3,0x68F190,(void*)S8},{0x74A7FC,0x643B40,(void*)S9},{0x74A818,0x643C10,(void*)S10},{0x74A82C,0xF5E285,(void*)S11},{0x74A856,0x6F0B60,(void*)S12},{0x74A874,0x6402E0,(void*)S13},{0x74A89D,0x6ECA10,(void*)S14},{0x74A8B9,0x6E0430,(void*)S15},{0x74A8E0,0x6E56F0,(void*)S16},{0x74A8F0,0x53C020,(void*)S17},{0x74A962,0x6E58A0,(void*)S18},{0x74AA11,0x723E50,(void*)S19},{0x74AAAE,0x793350,(void*)S20}};
+static void installSiteProfiler(void){
+  for(int i=0;i<NSITE;i++){ BYTE* c=(BYTE*)kSites[i].site;
+    if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=kSites[i].target){ logf_("[perf] call site mismatch - builder profiler off"); return; } }
+  for(int i=0;i<NSITE;i++){ BYTE* c=(BYTE*)kSites[i].site; DWORD old;
+    VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)kSites[i].fn-(int)(c+5); VirtualProtect(c,5,old,&old);
+    FlushInstructionCache(GetCurrentProcess(),c,5); }
+  logf_("[perf] marker builder call sites instrumented");
+}
+static void siteReport(long long freq){
+  char b[1800]; int o=0;
+  o+=wsprintfA(b+o,"[perf] builder calls:");
+  for(int i=0;i<NSITE;i++){ Perf p=g_site[i]; if(!p.n) continue;
+    unsigned tot=(unsigned)(p.tot*1000000/freq), mx=(unsigned)(p.max*1000000/freq);
+    o+=wsprintfA(b+o," %X->%X %u x, total %uus, max %uus |",kSites[i].site,kSites[i].target,p.n,tot,mx);
+    if(o>1600) break; }
+  logf_(b);
+  for(int i=0;i<NSITE;i++){ g_site[i].n=0; g_site[i].tot=0; g_site[i].max=0; }
+}
 static void installMarkerHooks(void){
   static const BYTE pm[6]={0x55,0x8B,0xEC,0x83,0xE4,0xF0};
   static const BYTE mu[5]={0x83,0xEC,0x0C,0x53,0x56};
@@ -649,6 +693,7 @@ static void installMarkerHooks(void){
   g_origPlaceMarkers=(Thiscall0v)hook(a,6,(void*)HookPlaceMarkers);
   g_origMarkerUpdate=(Thiscall0i)hook(b,5,(void*)HookMarkerUpdate);
   installItemHook();
+  if(g_profile>=2) installSiteProfiler();
 }
 
 static const BYTE kExpAW[5]={0x51,0x55,0x56,0x8B,0xF1};
@@ -722,14 +767,14 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 2). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 3). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
       long long freq=1; QueryPerformanceFrequency(&freq); if(freq<=0) freq=1;
       for(int k=0;;k++){
         if(g_allEvents && !g_origView && k%(g_nOrig?20:3)==0) patchEvents();
-        if(g_profile && k%100==99) perfReport(freq);
+        if(g_profile && k%100==99){ perfReport(freq); if(g_profile>=2) siteReport(freq); }
         Sleep(100); }
       return 0; }
     Sleep(10);
