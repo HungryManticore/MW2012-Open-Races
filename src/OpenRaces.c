@@ -305,16 +305,9 @@ static BYTE* eventTable(int* count){
 }
 
 /* returns number of entries patched (0 = nothing to do / not ready) */
-static BYTE* g_lastT=0; static BYTE** g_lastRecs=0; static int g_lastN=0;
 static int patchEvents_(void){
   int n; BYTE* t=eventTable(&n); if(!t) return 0;
   BYTE** recs=*(BYTE***)(t+0x10);
-  /* Same table as last time and every record still points at our list: nothing to do.
-     (VirtualQuery is slow in this process, so skip the per-record checks in this case.) */
-  if(t==g_lastT && recs==g_lastRecs && n==g_lastN && readable(recs[0])){
-    int same=1; for(int i=0;i<n&&same;i++){ BYTE* r=recs[i]; OrigRec* o=origFor(*(int*)(r+0xC));
-      BYTE* arr=*(BYTE**)(r+0x10); if(!o || (arr!=o->myArr && arr!=o->origArr)) same=0; }
-    if(same) return 0; }
   /* sanity + collect every car */
   int all[MAXCARS], nall=0;
   for(int i=0;i<n;i++){
@@ -357,7 +350,6 @@ static int patchEvents_(void){
     patched++;
   }
   if(patched){ char b[128]; wsprintfA(b,"[events] %d event entries opened to all %d cars",patched,nall); logf_(b); }
-  g_lastT=t; g_lastRecs=recs; g_lastN=n;
   return patched;
 }
 
@@ -722,6 +714,31 @@ static void perfReport(long long freq){
   for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; } g_rebuildAsked=g_rebuildSkipped=0;
 }
 
+/* Crash report: logs the first few hard exceptions (address, registers, return addresses on the stack),
+   marking addresses that are inside OpenRaces.asi. The game's own handling is not changed. */
+static int g_nCrash=0;
+static void addrName(char* o,unsigned a){
+  unsigned base=(unsigned)g_self, size=base?*(unsigned*)(base+*(unsigned*)(base+0x3C)+0x50):0;
+  if(base && a>=base && a<base+size) wsprintfA(o,"OpenRaces+%X",a-base); else wsprintfA(o,"%08X",a);
+}
+static long __stdcall CrashLog(void* xp){
+  unsigned* rec=*(unsigned**)xp; BYTE* ctx=((BYTE**)xp)[1]; unsigned code=rec[0];
+  if((code&0xF0000000)!=0xC0000000 || code==0xC0000027 || g_nCrash>=4) return 0;   /* only hard faults */
+  g_nCrash++;
+  char b[900], a[40]; DWORD t=GetTickCount()-g_t0; addrName(a,rec[3]);
+  int n=wsprintfA(b,"[crash %u.%us] exception %08X at %s",t/1000,(t%1000)/100,code,a);
+  if(code==0xC0000005) n+=wsprintfA(b+n," (%s %08X)",rec[5]?"writing":"reading",rec[6]);
+  n+=wsprintfA(b+n," eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X; stack:",
+     *(unsigned*)(ctx+0xB0),*(unsigned*)(ctx+0xA4),*(unsigned*)(ctx+0xAC),*(unsigned*)(ctx+0xA8),
+     *(unsigned*)(ctx+0xA0),*(unsigned*)(ctx+0x9C),*(unsigned*)(ctx+0xB4),*(unsigned*)(ctx+0xC4));
+  unsigned esp=*(unsigned*)(ctx+0xC4), base=(unsigned)g_self;
+  unsigned size=base?*(unsigned*)(base+*(unsigned*)(base+0x3C)+0x50):0;
+  int k=0; for(unsigned q=esp;k<20 && q<esp+0x1000;q+=4){ if(((q&0xFFF)==0 || q==esp) && !readable((void*)q)) break;
+    unsigned v=*(unsigned*)q;
+    if((v>0x401000&&v<0xF82000) || (base && v>=base && v<base+size)){ addrName(a,v); n+=wsprintfA(b+n," %s",a); k++; } }
+  logf_(b); return 0;
+}
+
 static DWORD __stdcall worker(void* x){
   char ini[520], lg[520], b[128];
   path(ini,"ini"); path(lg,"log");
@@ -736,11 +753,12 @@ static DWORD __stdcall worker(void* x){
   g_newFlagFix=GetPrivateProfileIntA("Settings","FixNewEventsFlag",1,ini);
   g_profile=GetPrivateProfileIntA("Settings","Profile",0,ini);
   if(g_logOn) g_log=CreateFileA(lg,0x40000000,1,0,2,0x80,0);
+  if(g_logOn) AddVectoredExceptionHandler(1,CrashLog);
   long long t; QueryPerformanceCounter(&t); g_rng^=(unsigned)t^(unsigned)(t>>32)^GetTickCount(); if(!g_rng)g_rng=1;
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 4). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 5). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
