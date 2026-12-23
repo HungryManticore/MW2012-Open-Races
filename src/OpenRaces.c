@@ -546,7 +546,6 @@ static float evDist2(int i,const float* pp){ EvPos* e=&g_ev[i]; if(!e->ok) retur
 static int markerHas(BYTE* me,int id){ int cnt=*(int*)(me+0x18C); if(cnt>MARKER_CAP) cnt=MARKER_CAP;
   for(int m=0;m<cnt;m++) if(*(int*)(me+0x4C+m*0x10)==id) return 1; return 0; }
 
-static BYTE* g_markerMe=0;
 
 static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
   BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
@@ -572,7 +571,7 @@ static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
     for(int m=0;m<cnt;m++) me[0x4C+m*0x10+0xC]=1;          /* survivors flagged again; the game unflags the ones it re-finds */
   }
   *(BYTE***)(data+0x10)=g_sortBuf;
-  { long long t0=pnow(); g_markerMe=me; g_origPlaceMarkers(me,edx); g_markerMe=0; padd(P_PLACE_GAME,t0); }
+  { long long t0=pnow(); g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); }
   *(BYTE***)(data+0x10)=arr;
   /* Remember which events got a marker, and which nearer ones the game passed over (not available
      to this car right now), so the update check below does not keep asking for them. */
@@ -584,7 +583,7 @@ static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
 static void __fastcall HookPlaceMarkers(BYTE* me,void* edx){
   unsigned ret=(unsigned)__builtin_return_address(0);
   long long t0=pnow();
-  if(!placeMarkers_(me,edx,ret)){ g_markerMe=me; g_origPlaceMarkers(me,edx); g_markerMe=0; padd(P_PLACE_GAME,t0); return; }
+  if(!placeMarkers_(me,edx,ret)){ g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); return; }
   padd(P_PLACE,t0);
 }
 /* Is a rebuild worth it? Only if an event the game would show is clearly nearer than the farthest marker. */
@@ -764,7 +763,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 6). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */

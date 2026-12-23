@@ -30,6 +30,7 @@ An ASI mod for **Need for Speed: Most Wanted (2012)**, PC version 1.4.0.0 (`NFS1
 | `AvoidDuplicateOpponents` | 1 | Avoid giving two opponents the same car |
 | `AvoidPlayerCar` | 1 | Avoid giving an opponent your own car |
 | `WriteLog` | 1 | Write `OpenRaces.log` next to the ASI |
+| `Profile` | 0 | 1 = log how long the mod's hooks take every 10 s, 2 = also time each step of the free-roam marker builder (for troubleshooting) |
 
 ## Building
 
