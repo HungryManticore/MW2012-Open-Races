@@ -99,10 +99,10 @@ static int isLocalPlayerSlot(BYTE* self,int slot){
 static int readable(void* p){ MBI m;
   return VirtualQuery(p,&m,sizeof m)&&m.State==0x1000&&!(m.Protect&0x101)&&m.Protect!=1; }
 /* Optional timing counters (Profile=1 in the ini): calls, total and worst time per hook, logged every 10 s. */
-enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_N };
-static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch"};
+enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_ITEMS, P_N };
+static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch","itemLookup(real)"};
 typedef struct { unsigned n; long long tot, max; } Perf;
-static Perf g_perf[P_N]; static int g_profile=0; static unsigned g_rebuildAsked=0, g_rebuildSkipped=0;
+static Perf g_perf[P_N]; static int g_profile=0; static unsigned g_rebuildAsked=0, g_rebuildSkipped=0, g_itemSkipped=0, g_itemCached=0;
 static long long pnow(void){ long long t=0; if(g_profile) QueryPerformanceCounter(&t); return t; }
 static void padd(int i,long long t0){ if(!g_profile) return; long long d=pnow()-t0; Perf* p=&g_perf[i]; p->n++; p->tot+=d; if(d>p->max) p->max=d; }
 #define MAXSLOT 32
@@ -305,9 +305,16 @@ static BYTE* eventTable(int* count){
 }
 
 /* returns number of entries patched (0 = nothing to do / not ready) */
+static BYTE* g_lastT=0; static BYTE** g_lastRecs=0; static int g_lastN=0;
 static int patchEvents_(void){
   int n; BYTE* t=eventTable(&n); if(!t) return 0;
   BYTE** recs=*(BYTE***)(t+0x10);
+  /* Same table as last time and every record still points at our list: nothing to do.
+     (VirtualQuery is slow in this process, so skip the per-record checks in this case.) */
+  if(t==g_lastT && recs==g_lastRecs && n==g_lastN && readable(recs[0])){
+    int same=1; for(int i=0;i<n&&same;i++){ BYTE* r=recs[i]; OrigRec* o=origFor(*(int*)(r+0xC));
+      BYTE* arr=*(BYTE**)(r+0x10); if(!o || (arr!=o->myArr && arr!=o->origArr)) same=0; }
+    if(same) return 0; }
   /* sanity + collect every car */
   int all[MAXCARS], nall=0;
   for(int i=0;i<n;i++){
@@ -350,11 +357,13 @@ static int patchEvents_(void){
     patched++;
   }
   if(patched){ char b[128]; wsprintfA(b,"[events] %d event entries opened to all %d cars",patched,nall); logf_(b); }
+  g_lastT=t; g_lastRecs=recs; g_lastN=n;
   return patched;
 }
 
 static int patchEvents(void){ long long t0=pnow(); int r=patchEvents_(); padd(P_PATCH,t0); return r; }
 
+static volatile unsigned g_itemGen=1;
 typedef void (__fastcall *AwardFn)(void*,void*);
 typedef int* (__fastcall *LookupFn)(void*,void*,int*,int);
 static AwardFn g_origAward;
@@ -380,6 +389,7 @@ static void __fastcall HookAward(void* self,void* edx){
     }
   }
   g_origAward(self,edx);
+  g_itemGen++;                      /* event finished: its award items may have changed */
 }
 /* ---- keep per-car data on the ORIGINAL lists ---- */
 typedef BYTE (__fastcall *HasAttrFn)(void*,void*,int);
@@ -537,6 +547,35 @@ static float evDist2(int i,const float* pp){ EvPos* e=&g_ev[i]; if(!e->ok) retur
 static int markerHas(BYTE* me,int id){ int cnt=*(int*)(me+0x18C); if(cnt>MARKER_CAP) cnt=MARKER_CAP;
   for(int m=0;m<cnt;m++) if(*(int*)(me+0x4C+m*0x10)==id) return 1; return 0; }
 
+/* The marker builder asks 0x723B10 "does this event have an award item?" for every event that passes its
+   checks. That lookup walks the save's award items by string key and costs ~0.1 ms. With every event open
+   to every car, that is ~90 calls per rebuild, and the game rebuilds its markers every 10 m while you drive.
+   - When all 20 marker slots are taken and the event has no marker, the answer is never used: skip it.
+   - Otherwise answers are cached until an event is finished (awards change) or 20 s have passed.      */
+#define ITEMS_CALL 0x0074A998
+typedef BYTE (__fastcall *ItemFn)(void*,void*,int,int*,int);
+static BYTE* g_markerMe=0;
+#define ICACHE 256
+static struct { int id; int idx; BYTE res; } g_ic[ICACHE]; static int g_nic=0; static unsigned g_icGen=0; static DWORD g_icTime=0;
+static BYTE __fastcall ItemLookup(void* self,void* edx,int ev,int* out,int flag){
+  BYTE* me=g_markerMe;
+  if(me && !flag && *(int*)(me+0x18C)>=MARKER_CAP && !markerHas(me,ev)){ g_itemSkipped++; return 0; }
+  if(!flag){ DWORD now=GetTickCount();
+    if(g_icGen!=g_itemGen || now-g_icTime>20000){ g_nic=0; g_icGen=g_itemGen; g_icTime=now; }
+    for(int i=0;i<g_nic;i++) if(g_ic[i].id==ev){ g_itemCached++; if(g_ic[i].res) *out=g_ic[i].idx; return g_ic[i].res; } }
+  long long t0=pnow();
+  BYTE r=((ItemFn)0x00723B10)(self,edx,ev,out,flag);
+  padd(P_ITEMS,t0);
+  if(!flag && g_nic<ICACHE){ g_ic[g_nic].id=ev; g_ic[g_nic].res=r; g_ic[g_nic].idx=r?*out:0; g_nic++; }
+  return r;
+}
+static void installItemHook(void){
+  BYTE* c=(BYTE*)ITEMS_CALL;
+  if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x00723B10u){ logf_("[events] marker item lookup not found - not cached"); return; }
+  DWORD old; VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)ItemLookup-(int)(c+5);
+  VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5);
+}
+
 static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
   BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
   if(!g_allEvents || !root || !pp) return 0;
@@ -561,7 +600,7 @@ static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
     for(int m=0;m<cnt;m++) me[0x4C+m*0x10+0xC]=1;          /* survivors flagged again; the game unflags the ones it re-finds */
   }
   *(BYTE***)(data+0x10)=g_sortBuf;
-  { long long t0=pnow(); g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); }
+  { long long t0=pnow(); g_markerMe=me; g_origPlaceMarkers(me,edx); g_markerMe=0; padd(P_PLACE_GAME,t0); }
   *(BYTE***)(data+0x10)=arr;
   /* Remember which events got a marker, and which nearer ones the game passed over (not available
      to this car right now), so the update check below does not keep asking for them. */
@@ -573,7 +612,7 @@ static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
 static void __fastcall HookPlaceMarkers(BYTE* me,void* edx){
   unsigned ret=(unsigned)__builtin_return_address(0);
   long long t0=pnow();
-  if(!placeMarkers_(me,edx,ret)){ g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); return; }
+  if(!placeMarkers_(me,edx,ret)){ g_markerMe=me; g_origPlaceMarkers(me,edx); g_markerMe=0; padd(P_PLACE_GAME,t0); return; }
   padd(P_PLACE,t0);
 }
 /* Is a rebuild worth it? Only if an event the game would show is clearly nearer than the farthest marker. */
@@ -609,6 +648,7 @@ static void installMarkerHooks(void){
   for(int i=0;i<5;i++) if(b[i]!=mu[i]||c[i]!=rm[i]){ logf_("[events] marker functions not found"); return; }
   g_origPlaceMarkers=(Thiscall0v)hook(a,6,(void*)HookPlaceMarkers);
   g_origMarkerUpdate=(Thiscall0i)hook(b,5,(void*)HookMarkerUpdate);
+  installItemHook();
 }
 
 static const BYTE kExpAW[5]={0x51,0x55,0x56,0x8B,0xF1};
@@ -656,12 +696,12 @@ static void path(char* out,const char* ext){
 
 static void perfReport(long long freq){
   char b[640]; int o=0; DWORD t=(GetTickCount()-g_t0)/1000;
-  o+=wsprintfA(b+o,"[perf %us] rebuilds asked %u, avoided %u |",t,g_rebuildAsked,g_rebuildSkipped);
+  o+=wsprintfA(b+o,"[perf %us] rebuilds asked %u, avoided %u | item lookups skipped %u, cached %u |",t,g_rebuildAsked,g_rebuildSkipped,g_itemSkipped,g_itemCached);
   for(int i=0;i<P_N;i++){ Perf p=g_perf[i]; if(!p.n) continue;
     unsigned avg=(unsigned)(p.tot*1000000/freq/p.n), mx=(unsigned)(p.max*1000000/freq);
     o+=wsprintfA(b+o," %s %u calls avg %uus max %uus |",kPerfName[i],p.n,avg,mx); }
   logf_(b);
-  for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; } g_rebuildAsked=g_rebuildSkipped=0;
+  for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; } g_rebuildAsked=g_rebuildSkipped=g_itemSkipped=g_itemCached=0;
 }
 
 static DWORD __stdcall worker(void* x){
@@ -682,7 +722,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 2). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
