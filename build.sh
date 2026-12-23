@@ -10,6 +10,11 @@ fi
 WINDRES=${WINDRES:-i686-w64-mingw32-windres}
 mkdir -p build dist
 "$WINDRES" -O coff -i src/OpenRaces.rc -o build/OpenRaces.res.o
-"$CC" -O2 -mno-sse -fno-stack-protector -Wall -Wno-unused-function -Wno-unused-variable \
+# gcc's crtbegin.o registers DWARF unwind tables through LoadLibrary/GetProcAddress on libgcc_s.
+# This C DLL has no exceptions to unwind, so link empty stand-ins and keep those imports out.
+mkdir -p build/crt
+echo "" | "$CC" -x c -c - -o build/crt/crtbegin.o
+cp build/crt/crtbegin.o build/crt/crtend.o
+"$CC" -B build/crt/ -O2 -mno-sse -Wno-misleading-indentation -fno-stack-protector -Wall -Wno-unused-function -Wno-unused-variable \
   -shared -static-libgcc -s -o dist/OpenRaces.asi src/OpenRaces.c build/OpenRaces.res.o -luser32 -lkernel32
 echo "built dist/OpenRaces.asi"
