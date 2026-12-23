@@ -18,7 +18,7 @@
  *   0x006ECA10  event/car membership                     - EasyDrive Races caller gets original lists
  *   0x00702710  car event state ("NEW" flag)             - flag recomputed
  *   0x0074A600  free-roam event markers (20 slots)       - filled with the nearest events
- *   0x00755220  marker update                            - refresh every 100 m
+ *   0x00755220  marker update                            - rebuilt only when a nearer event comes into range
  */
 typedef unsigned long DWORD; typedef int BOOL; typedef void* HANDLE; typedef unsigned long SIZE_T;
 typedef unsigned char BYTE;
@@ -31,7 +31,7 @@ API BOOL WriteFile(HANDLE,const void*,DWORD,DWORD*,void*); API BOOL FlushFileBuf
 API BOOL VirtualProtect(void*,SIZE_T,DWORD,DWORD*); API void* VirtualAlloc(void*,SIZE_T,DWORD,DWORD);
 API BOOL FlushInstructionCache(HANDLE,const void*,SIZE_T); API HANDLE GetCurrentProcess(void);
 API unsigned GetPrivateProfileIntA(const char*,const char*,int,const char*);
-API BOOL QueryPerformanceCounter(long long*);
+API BOOL QueryPerformanceCounter(long long*); API BOOL QueryPerformanceFrequency(long long*);
 API void* AddVectoredExceptionHandler(unsigned long,long(__stdcall*)(void*));
 typedef struct { void* BaseAddress; void* AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State; DWORD Protect; DWORD Type; } MBI;
 API SIZE_T VirtualQuery(const void*,MBI*,SIZE_T);
@@ -68,7 +68,7 @@ static const BYTE kExpSet[16]={0x83,0xEC,0x10,0x53,0x55,0x56,0x8B,0x74,0x24,0x20
 static int slen(const char* s){int n=0;while(s[n])n++;return n;}
 static void logf_(const char* s){
   if(!g_logOn||g_log==(HANDLE)-1)return; DWORD w;
-  WriteFile(g_log,s,slen(s),&w,0); WriteFile(g_log,"\r\n",2,&w,0); FlushFileBuffers(g_log);
+  WriteFile(g_log,s,slen(s),&w,0); WriteFile(g_log,"\r\n",2,&w,0);
 }
 static unsigned rnd(void){ g_rng^=g_rng<<13; g_rng^=g_rng>>17; g_rng^=g_rng<<5; return g_rng; }
 static const Car* find(int id){ for(int i=0;i<NCARS;i++) if(kCars[i].id==id) return &kCars[i]; return 0; }
@@ -98,6 +98,13 @@ static int isLocalPlayerSlot(BYTE* self,int slot){
 
 static int readable(void* p){ MBI m;
   return VirtualQuery(p,&m,sizeof m)&&m.State==0x1000&&!(m.Protect&0x101)&&m.Protect!=1; }
+/* Optional timing counters (Profile=1 in the ini): calls, total and worst time per hook, logged every 10 s. */
+enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_N };
+static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch"};
+typedef struct { unsigned n; long long tot, max; } Perf;
+static Perf g_perf[P_N]; static int g_profile=0; static unsigned g_rebuildAsked=0, g_rebuildSkipped=0;
+static long long pnow(void){ long long t=0; if(g_profile) QueryPerformanceCounter(&t); return t; }
+static void padd(int i,long long t0){ if(!g_profile) return; long long d=pnow()-t0; Perf* p=&g_perf[i]; p->n++; p->tot+=d; if(d>p->max) p->max=d; }
 #define MAXSLOT 32
 #define MW_AI_PROFILE 0x001601B1
 static int g_slotOrig[MAXSLOT], g_slotNew[MAXSLOT], g_slotPaint[MAXSLOT]; static DWORD g_slotTime[MAXSLOT];
@@ -298,7 +305,7 @@ static BYTE* eventTable(int* count){
 }
 
 /* returns number of entries patched (0 = nothing to do / not ready) */
-static int patchEvents(void){
+static int patchEvents_(void){
   int n; BYTE* t=eventTable(&n); if(!t) return 0;
   BYTE** recs=*(BYTE***)(t+0x10);
   /* sanity + collect every car */
@@ -346,6 +353,8 @@ static int patchEvents(void){
   return patched;
 }
 
+static int patchEvents(void){ long long t0=pnow(); int r=patchEvents_(); padd(P_PATCH,t0); return r; }
+
 typedef void (__fastcall *AwardFn)(void*,void*);
 typedef int* (__fastcall *LookupFn)(void*,void*,int*,int);
 static AwardFn g_origAward;
@@ -385,6 +394,7 @@ static int tableMember(BYTE* self,int key,int car){
   return 0;
 }
 static void __fastcall MyCarEvents(BYTE* self,void* edx,BYTE* out,int car){
+  long long t0=pnow();
   BYTE* root=*(BYTE**)(self+0xA4); BYTE* edm=*(BYTE**)(root+0x2F3FC); BYTE* lk=*(BYTE**)(edm+4);
   unsigned h=*(unsigned*)(lk+0x11C), off=*(unsigned*)(lk+0x120);
   BYTE* data=(BYTE*)(*(unsigned*)(h+0x28)+off); int n=*(unsigned short*)(data+0x14);
@@ -396,6 +406,7 @@ static void __fastcall MyCarEvents(BYTE* self,void* edx,BYTE* out,int car){
     int member = o ? inOrig(o,car) : tableMember(self,key,car);
     if(member && ev[0xEA]){ int c=*(int*)(out+0x28); if(c!=10){ ((BYTE**)out)[c]=ev; *(int*)(out+0x28)=c+1; } }
   }
+  padd(P_CAREVENTS,t0);
 }
 /* Guards: these per-event lookups crash if asked about an event the game has no data for. */
 typedef int (__fastcall *Ev3Fn)(void*,void*,void*,int,int);
@@ -432,8 +443,12 @@ static Thiscall0 g_origNewFlags;
 typedef void* (__fastcall *GetObjFn)(void*,void*);
 typedef void* (__fastcall *GetCarFn)(void*,void*,int*);
 typedef BYTE (__fastcall *Bool1Fn)(void*,void*,int);
+static void HookNewFlags_(void* self);
 static void __fastcall HookNewFlags(void* self,void* edx){
   g_origNewFlags(self,edx);
+  long long t0=pnow(); HookNewFlags_(self); padd(P_NEWFLAGS,t0);
+}
+static void HookNewFlags_(void* self){
   if(!g_nOrig || !g_newFlagFix) return;
   BYTE* me=(BYTE*)self; BYTE* root=*(BYTE**)(me+0xA4); if(!root) return;
   int carbuf[4]={0,0,0,0};
@@ -479,9 +494,11 @@ static void installViewHooks(void){
 }
 
 /* ---- Free-roam / minimap markers: the game has room for 20 event markers. ----
-   Keep them filled with the 20 events nearest the player and refresh as the player drives. */
+   Keep them filled with the 20 events nearest the player. Event positions are looked up once and cached.
+   While the player drives, the markers are only rebuilt when an event that could be shown is clearly
+   nearer than the farthest marker on the map (a rebuild costs the game a frame hitch). */
 #define MARKER_CAP 20
-#define REFRESH_DIST 100.0f
+#define CHECK_DIST 50.0f
 typedef void (__fastcall *Thiscall0v)(void*,void*);
 typedef int  (__fastcall *Thiscall0i)(void*,void*);
 typedef int* (__fastcall *EvLocFn)(void*,void*,int*,int);
@@ -489,52 +506,98 @@ typedef float* (__fastcall *PosFn)(void*,void*,int);
 static Thiscall0v g_origPlaceMarkers; static Thiscall0i g_origMarkerUpdate;
 static float g_lastCenter[3]; static int g_haveCenter=0;
 static BYTE** g_sortBuf=0; static int g_sortCap=0;
+/* per-event cache, same order as the game's event array */
+typedef struct { float p[3]; int id; BYTE ok, placed, skipped, pad; } EvPos;
+static EvPos* g_ev=0; static int g_evCap=0, g_evN=0; static BYTE** g_evArr=0; static float* g_evDist=0; static int* g_evIdx=0;
 
 static BYTE* rootFromMarkers(BYTE* me){ BYTE* a=*(BYTE**)(me+0x18); if(!a) return 0; BYTE* b=*(BYTE**)(a+0x28); if(!b) return 0; return *(BYTE**)(b+4); }
 static float* playerPos(BYTE* root){ BYTE* p=*(BYTE**)(root+0x2F480); return p?(float*)(p+0x2CD50):0; }
-static float eventDist2(BYTE* lk,int evId,const float* pp){
-  int out[2]={0,0}; ((EvLocFn)0x006E56F0)(lk,0,out,evId);
-  void* posMgr=*(void**)0x010EDAF0; if(!posMgr) return 3.0e38f;
-  float* p=((PosFn)0x0053C020)(posMgr,0,out[0]); if(!p) return 3.0e38f;
-  float dx=p[0]-pp[0], dy=p[1]-pp[1], dz=p[2]-pp[2]; return dx*dx+dy*dy+dz*dz;
-}
-static void __fastcall HookPlaceMarkers(BYTE* me,void* edx){
-  unsigned ret=(unsigned)__builtin_return_address(0);
-  BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
-  if(!g_allEvents || !root || !pp){ g_origPlaceMarkers(me,edx); return; }
+static BYTE* eventData(BYTE* root,BYTE** lkOut){
   BYTE* lk=*(BYTE**)(*(BYTE**)(root+0x2F3FC)+4);
   unsigned h=*(unsigned*)(lk+0x11C), off=*(unsigned*)(lk+0x120);
-  BYTE* data=(BYTE*)(*(unsigned*)(h+0x28)+off); int n=*(unsigned short*)(data+0x14);
+  *lkOut=lk; return (BYTE*)(*(unsigned*)(h+0x28)+off);
+}
+static int evCacheSync(BYTE* lk,BYTE** arr,int n){
+  if(g_evCap<n){ int cap=n+64; BYTE* m=(BYTE*)VirtualAlloc(0,cap*(sizeof(EvPos)+8),0x3000,0x04); if(!m) return 0;
+    g_ev=(EvPos*)m; g_evDist=(float*)(m+cap*sizeof(EvPos)); g_evIdx=(int*)(m+cap*(sizeof(EvPos)+4)); g_evCap=cap; g_evArr=0; }
+  if(arr!=g_evArr || n!=g_evN){ for(int i=0;i<n;i++){ g_ev[i].ok=0; g_ev[i].placed=0; g_ev[i].skipped=0; g_ev[i].id=0; }
+    g_evArr=arr; g_evN=n; }
+  void* posMgr=*(void**)0x010EDAF0;
+  for(int i=0;i<n;i++){ EvPos* e=&g_ev[i]; int id=*(int*)(arr[i]+0x18);
+    if(e->ok && e->id==id) continue;
+    e->id=id; e->ok=0; e->placed=0; e->skipped=0;
+    if(!posMgr) continue;
+    int out[2]={0,0}; ((EvLocFn)0x006E56F0)(lk,0,out,id);
+    float* p=((PosFn)0x0053C020)(posMgr,0,out[0]); if(!p) continue;
+    e->p[0]=p[0]; e->p[1]=p[1]; e->p[2]=p[2]; e->ok=1; }
+  return 1;
+}
+static float evDist2(int i,const float* pp){ EvPos* e=&g_ev[i]; if(!e->ok) return 3.0e38f;
+  float dx=e->p[0]-pp[0], dy=e->p[1]-pp[1], dz=e->p[2]-pp[2]; return dx*dx+dy*dy+dz*dz; }
+static int markerHas(BYTE* me,int id){ int cnt=*(int*)(me+0x18C); if(cnt>MARKER_CAP) cnt=MARKER_CAP;
+  for(int m=0;m<cnt;m++) if(*(int*)(me+0x4C+m*0x10)==id) return 1; return 0; }
+
+static int placeMarkers_(BYTE* me,void* edx,unsigned ret){
+  BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
+  if(!g_allEvents || !root || !pp) return 0;
+  BYTE* lk; BYTE* data=eventData(root,&lk); int n=*(unsigned short*)(data+0x14);
   BYTE** arr=*(BYTE***)(data+0x10);
-  if(n<=0||n>1024){ g_origPlaceMarkers(me,edx); return; }
-  if(g_sortCap<n){ g_sortBuf=(BYTE**)VirtualAlloc(0,(n+64)*8,0x3000,0x04); g_sortCap=g_sortBuf?n+64:0; }
-  if(!g_sortBuf){ g_origPlaceMarkers(me,edx); return; }
-  float* dist=(float*)(g_sortBuf+g_sortCap);            /* second half of the buffer */
-  for(int i=0;i<n;i++){ g_sortBuf[i]=arr[i]; dist[i]=eventDist2(lk,*(int*)(arr[i]+0x18),pp); }
-  for(int i=1;i<n;i++){ BYTE* e=g_sortBuf[i]; float dv=dist[i]; int j=i-1;      /* insertion sort, nearest first */
-    while(j>=0 && dist[j]>dv){ g_sortBuf[j+1]=g_sortBuf[j]; dist[j+1]=dist[j]; j--; } g_sortBuf[j+1]=e; dist[j+1]=dv; }
+  if(n<=0||n>1024) return 0;
+  if(g_sortCap<n){ g_sortBuf=(BYTE**)VirtualAlloc(0,(n+64)*4,0x3000,0x04); g_sortCap=g_sortBuf?n+64:0; }
+  if(!g_sortBuf || !evCacheSync(lk,arr,n)) return 0;
+  int* idx=g_evIdx; float* dist=g_evDist;
+  for(int i=0;i<n;i++){ idx[i]=i; dist[i]=evDist2(i,pp); }
+  for(int i=1;i<n;i++){ int e=idx[i]; float dv=dist[e]; int j=i-1;      /* insertion sort by distance, nearest first */
+    while(j>=0 && dist[idx[j]]>dv){ idx[j+1]=idx[j]; j--; } idx[j+1]=e; }
+  for(int k=0;k<n;k++) g_sortBuf[k]=arr[idx[k]];
   if(ret==0x00755362){
     /* refresh: every marker is flagged for removal. Drop the far ones now so near events fit;
        keep the ones still among the nearest events (the game re-confirms them). */
-    int cnt=*(int*)(me+0x18C); BYTE keep[64];
-    for(int m=0;m<cnt && m<64;m++){ BYTE* ent=me+0x4C+m*0x10; int id=*(int*)ent; keep[m]=0;
-      for(int k=0;k<n && k<MARKER_CAP;k++) if(*(int*)(g_sortBuf[k]+0x18)==id){ keep[m]=1; break; }
-      if(keep[m]) ent[0xC]=0; }
+    int cnt=*(int*)(me+0x18C);
+    for(int m=0;m<cnt && m<64;m++){ BYTE* ent=me+0x4C+m*0x10; int id=*(int*)ent;
+      for(int k=0;k<n && k<MARKER_CAP;k++) if(g_ev[idx[k]].id==id){ ent[0xC]=0; break; } }
     ((Thiscall0v)0x00755160)(me,0);                        /* removes the far (still flagged) markers */
     cnt=*(int*)(me+0x18C);
     for(int m=0;m<cnt;m++) me[0x4C+m*0x10+0xC]=1;          /* survivors flagged again; the game unflags the ones it re-finds */
   }
   *(BYTE***)(data+0x10)=g_sortBuf;
-  g_origPlaceMarkers(me,edx);
+  { long long t0=pnow(); g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); }
   *(BYTE***)(data+0x10)=arr;
+  /* Remember which events got a marker, and which nearer ones the game passed over (not available
+     to this car right now), so the update check below does not keep asking for them. */
+  int cnt=*(int*)(me+0x18C), last=-1;
+  for(int k=0;k<n;k++){ EvPos* e=&g_ev[idx[k]]; e->placed=(BYTE)markerHas(me,e->id); if(e->placed) last=k; }
+  for(int k=0;k<n;k++){ EvPos* e=&g_ev[idx[k]]; e->skipped=(BYTE)(!e->placed && (cnt<MARKER_CAP || k<last)); }
+  return 1;
+}
+static void __fastcall HookPlaceMarkers(BYTE* me,void* edx){
+  unsigned ret=(unsigned)__builtin_return_address(0);
+  long long t0=pnow();
+  if(!placeMarkers_(me,edx,ret)){ g_origPlaceMarkers(me,edx); padd(P_PLACE_GAME,t0); return; }
+  padd(P_PLACE,t0);
+}
+/* Is a rebuild worth it? Only if an event the game would show is clearly nearer than the farthest marker. */
+static int markersStale(BYTE* me,BYTE* root,const float* pp){
+  BYTE* lk; BYTE* data=eventData(root,&lk); int n=*(unsigned short*)(data+0x14);
+  BYTE** arr=*(BYTE***)(data+0x10);
+  if(!g_ev || arr!=g_evArr || n!=g_evN) return 1;             /* event list changed: let the game rebuild */
+  int cnt=*(int*)(me+0x18C); if(cnt<MARKER_CAP) return 0;   /* every event that can be shown already is */
+  float far=0; for(int i=0;i<n;i++) if(g_ev[i].placed){ float d=evDist2(i,pp); if(d>far) far=d; }
+  far*=0.81f;                                                /* must be at least 10% nearer: no flip-flopping */
+  for(int i=0;i<n;i++){ EvPos* e=&g_ev[i]; if(!e->ok||e->placed||e->skipped) continue;
+    if(evDist2(i,pp)<far) return 1; }
+  return 0;
 }
 static int __fastcall HookMarkerUpdate(BYTE* me,void* edx){
+  long long t0=pnow();
   if(g_allEvents){ BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
     if(pp){ float dx=pp[0]-g_lastCenter[0], dy=pp[1]-g_lastCenter[1], dz=pp[2]-g_lastCenter[2];
-      if(!g_haveCenter || dx*dx+dy*dy+dz*dz > REFRESH_DIST*REFRESH_DIST){
+      if(!g_haveCenter || dx*dx+dy*dy+dz*dz > CHECK_DIST*CHECK_DIST){
         g_lastCenter[0]=pp[0]; g_lastCenter[1]=pp[1]; g_lastCenter[2]=pp[2];
-        if(g_haveCenter) *(int*)(me+0x1E0)=-1;             /* makes the game rebuild its markers this frame */
+        if(g_haveCenter){ if(markersStale(me,root,pp)){ *(int*)(me+0x1E0)=-1; g_rebuildAsked++; }   /* game rebuilds its markers this frame */
+                          else g_rebuildSkipped++; }
         g_haveCenter=1; } } }
+  padd(P_UPDATE,t0);
   return g_origMarkerUpdate(me,edx);
 }
 static void installMarkerHooks(void){
@@ -591,6 +654,16 @@ static void path(char* out,const char* ext){
   while(n&&out[n-1]!='.')n--; for(int i=0;ext[i];i++)out[n++]=ext[i]; out[n]=0;
 }
 
+static void perfReport(long long freq){
+  char b[640]; int o=0; DWORD t=(GetTickCount()-g_t0)/1000;
+  o+=wsprintfA(b+o,"[perf %us] rebuilds asked %u, avoided %u |",t,g_rebuildAsked,g_rebuildSkipped);
+  for(int i=0;i<P_N;i++){ Perf p=g_perf[i]; if(!p.n) continue;
+    unsigned avg=(unsigned)(p.tot*1000000/freq/p.n), mx=(unsigned)(p.max*1000000/freq);
+    o+=wsprintfA(b+o," %s %u calls avg %uus max %uus |",kPerfName[i],p.n,avg,mx); }
+  logf_(b);
+  for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; } g_rebuildAsked=g_rebuildSkipped=0;
+}
+
 static DWORD __stdcall worker(void* x){
   char ini[520], lg[520], b[128];
   path(ini,"ini"); path(lg,"log");
@@ -603,15 +676,21 @@ static DWORD __stdcall worker(void* x){
   g_paint=GetPrivateProfileIntA("Settings","RandomizePaint",1,ini);
   g_allEvents=GetPrivateProfileIntA("Settings","AllEventsForAllCars",1,ini);
   g_newFlagFix=GetPrivateProfileIntA("Settings","FixNewEventsFlag",1,ini);
+  g_profile=GetPrivateProfileIntA("Settings","Profile",0,ini);
   if(g_logOn) g_log=CreateFileA(lg,0x40000000,1,0,2,0x80,0);
   long long t; QueryPerformanceCounter(&t); g_rng^=(unsigned)t^(unsigned)(t>>32)^GetTickCount(); if(!g_rng)g_rng=1;
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
-      for(int k=0;;k++){ if(g_allEvents && !g_origView && k%3==0) patchEvents(); Sleep(100); }
+      /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
+      long long freq=1; QueryPerformanceFrequency(&freq); if(freq<=0) freq=1;
+      for(int k=0;;k++){
+        if(g_allEvents && !g_origView && k%(g_nOrig?20:3)==0) patchEvents();
+        if(g_profile && k%100==99) perfReport(freq);
+        Sleep(100); }
       return 0; }
     Sleep(10);
   }

@@ -1,8 +1,8 @@
 /* no headers needed: 0x40004L = 0x40004, 0x2L = 2 */
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION     1,3,0,0
- PRODUCTVERSION  1,3,0,0
+ FILEVERSION     1,3,1,0
+ PRODUCTVERSION  1,3,1,0
  FILEFLAGSMASK   0x3fL
  FILEFLAGS       0x0L
  FILEOS          0x40004L
@@ -15,12 +15,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "HungryManticore"
             VALUE "FileDescription",  "Open Races - ASI plugin for Need for Speed: Most Wanted (2012)"
-            VALUE "FileVersion",      "1.3.0.0"
+            VALUE "FileVersion",      "1.3.1.0"
             VALUE "InternalName",     "OpenRaces"
             VALUE "LegalCopyright",   "Open source, see https://github.com/HungryManticore/MW2012-Open-Races"
             VALUE "OriginalFilename", "OpenRaces.asi"
             VALUE "ProductName",      "Open Races"
-            VALUE "ProductVersion",   "1.3.0.0"
+            VALUE "ProductVersion",   "1.3.1.0"
             VALUE "Comments",         "Game mod (ASI plugin) loaded by an ASI loader into NFS13.exe v1.4.0.0"
         END
     END
