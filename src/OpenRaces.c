@@ -412,11 +412,17 @@ static void __fastcall MyCarEvents(BYTE* self,void* edx,BYTE* out,int car){
 typedef int (__fastcall *Ev3Fn)(void*,void*,void*,int,int);
 typedef int (__fastcall *Ev2Fn)(void*,void*,void*,int);
 static Ev3Fn g_origDiff, g_origRewardType; static Ev2Fn g_origMinDiff;
+/* Same answer as checking the returned handle with readable(), but without calling VirtualQuery
+   (~0.1 ms here) every time: these guards run ~100 times per marker rebuild, i.e. every 10 m driven.
+   - Found: the lookup hands back the event table's own handle - known good.
+   - Not found: it hands back the game's shared default handle. That one is checked with readable()
+     once and the answer remembered, so the game keeps getting exactly the answers it got before. */
+static unsigned g_okHandle=0;
 static int eventKnown(void* lk,int ev){ int out[2]={0,0}; if(!lk) return 0;
   ((LookupFn)0x006E5DC0)(lk,0,out,ev);
-  /* Found: the lookup hands back the event table's own handle. Not found: a shared default.
-     (No VirtualQuery here: it costs ~0.1 ms in this process, and these guards run ~100 times per marker rebuild.) */
-  return out[0] && out[0]==*(int*)((BYTE*)lk+0x11C) && *(unsigned*)(out[0]+0x28); }
+  unsigned h=(unsigned)out[0]; if(!h) return 0;
+  if(h!=*(unsigned*)((BYTE*)lk+0x11C) && h!=g_okHandle){ if(!readable((void*)h)) return 0; g_okHandle=h; }
+  return *(unsigned*)(h+0x28)!=0; }
 static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ return eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; }
 static int __fastcall GuardReward(void* lk,void* edx,void* root,int ev,int car){ return eventKnown(lk,ev)?g_origRewardType(lk,edx,root,ev,car):0; }
 static int __fastcall GuardMinDiff(void* lk,void* edx,void* root,int ev){ return eventKnown(lk,ev)?g_origMinDiff(lk,edx,root,ev):-1; }
@@ -758,7 +764,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 5). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1 test 6). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
