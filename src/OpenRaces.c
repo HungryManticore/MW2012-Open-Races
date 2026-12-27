@@ -119,6 +119,9 @@ static void paddr(int i,long long t0,unsigned ret){ if(!g_profile) return; long 
   if(g_slowTicks && d>g_slowTicks && g_nSlow<40){ char b[160]; g_nSlow++; DWORD t=GetTickCount();
     wsprintfA(b,"[slow] %s took %u us (called from %08X)",kPerfName[i],(unsigned)(d*1000/(g_slowTicks)),ret); logf_(b); } }
 static void padd(int i,long long t0){ paddr(i,t0,0); }
+#ifdef SAMPLER
+static volatile long long g_patchA=0, g_patchB=0, g_hitchPatch=0; static long long g_ema=0;
+#endif
 #define MAXSLOT 32
 #define MW_AI_PROFILE 0x001601B1
 static int g_slotOrig[MAXSLOT], g_slotNew[MAXSLOT], g_slotPaint[MAXSLOT]; static DWORD g_slotTime[MAXSLOT];
@@ -374,7 +377,15 @@ static int patchEvents_(void){
   return patched;
 }
 
-static int patchEvents(void){ long long t0=pnow(); int r=patchEvents_(); padd(P_PATCH,t0); return r; }
+static int patchEvents(void){ long long t0=pnow();
+#ifdef SAMPLER
+  { long long q; QueryPerformanceCounter(&q); g_patchB=0; g_patchA=q; }
+#endif
+  int r=patchEvents_();
+#ifdef SAMPLER
+  { long long q; QueryPerformanceCounter(&q); g_patchB=q; }
+#endif
+  padd(P_PATCH,t0); return r; }
 
 typedef void (__fastcall *AwardFn)(void*,void*);
 typedef int* (__fastcall *LookupFn)(void*,void*,int*,int);
@@ -457,8 +468,14 @@ static Sample g_samp[NSAMP]; static volatile unsigned g_nsamp=0;
 static volatile DWORD g_mainTid=0; static volatile long long g_frameT=0, g_hitchA=0, g_hitchB=0; static long long g_qfreq=1;
 static void frameTick(void){ long long now; QueryPerformanceCounter(&now);
   if(!g_mainTid) g_mainTid=GetCurrentThreadId();
-  long long prev=g_frameT; g_frameT=now;
-  if(prev && now-prev>g_qfreq/25 && now-prev<g_qfreq*2 && !g_hitchB){   /* 40 ms .. 2 s (longer = loading) */ g_hitchA=prev; g_hitchB=now; } }   /* > 40 ms */
+  long long prev=g_frameT; g_frameT=now; if(!prev) return;
+  long long dt=now-prev;
+  if(dt>g_qfreq*2){ g_ema=0; return; }                                  /* loading screen */
+  if(!g_ema){ g_ema=dt; return; }
+  /* hitch: clearly longer than the recent average frame (1.8x and at least 6 ms more) */
+  if(dt*10>g_ema*18 && dt>g_ema+g_qfreq*6/1000 && !g_hitchB){
+    g_hitchA=prev; g_hitchB=now; g_hitchPatch=(g_patchA && g_patchA<now && (g_patchB==0||g_patchB>prev)); }
+  g_ema+=(dt-g_ema)/16; }
 static int inText(unsigned v){ return v>0x401000 && v<0xF82000; }
 static void dumpHitch(void){
   long long a=g_hitchA, b=g_hitchB; unsigned n=g_nsamp;
@@ -469,7 +486,7 @@ static void dumpHitch(void){
     for(j=0;j<ns;j++) if(sig[j][0]==k&&sig[j][1]==x->c1&&sig[j][2]==x->c2&&sig[j][3]==x->c3){sc[j]++;break;}
     if(j==ns&&ns<48){sig[ns][0]=k;sig[ns][1]=x->c1;sig[ns][2]=x->c2;sig[ns][3]=x->c3;sc[ns++]=1;} }
   char buf[1800]; int o=0; DWORD t=GetTickCount()-g_t0;
-  o+=wsprintfA(buf+o,"[hitch %u.%us] frame took %u ms, %d samples. where:",t/1000,(t%1000)/100,(unsigned)((b-a)*1000/g_qfreq),tot);
+  o+=wsprintfA(buf+o,"[hitch %u.%us] frame took %u ms (average %u ms)%s, %d samples. where:",t/1000,(t%1000)/100,(unsigned)((b-a)*1000/g_qfreq),(unsigned)(g_ema*1000/g_qfreq),g_hitchPatch?" during eventPatch":"",tot);
   for(int r=0;r<10;r++){ int best=-1; for(int j=0;j<nk;j++) if(cnt[j]&&(best<0||cnt[j]>cnt[best])) best=j; if(best<0) break;
     o+=wsprintfA(buf+o," %X(%u)",key[best],cnt[best]); cnt[best]=0; }
   o+=wsprintfA(buf+o," | stacks:");
@@ -493,7 +510,7 @@ static DWORD __stdcall sampler(void* x){
     if(!g_mainTid){ Sleep(200); continue; }
     if(!th){ th=OpenThread(0x0002|0x0008|0x0040,0,g_mainTid); if(!th){ Sleep(1000); continue; } logf_("[sampler] attached to the game thread"); }
     long long now; QueryPerformanceCounter(&now);
-    if(g_hitchB){ if(nh<60){ dumpHitch(); nh++; } g_hitchB=0; }
+    if(g_hitchB){ if(nh<150){ dumpHitch(); nh++; } g_hitchB=0; }
     if(!g_frameT || now-g_frameT>g_qfreq){ Sleep(50); continue; }      /* not racing: idle */
     if(SuspendThread(th)!=(DWORD)-1){
       ctx[0]=0x10003;  /* CONTEXT_i386 | CONTROL | INTEGER */
@@ -853,7 +870,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 3). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 4). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
