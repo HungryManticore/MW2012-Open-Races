@@ -458,7 +458,7 @@ static volatile DWORD g_mainTid=0; static volatile long long g_frameT=0, g_hitch
 static void frameTick(void){ long long now; QueryPerformanceCounter(&now);
   if(!g_mainTid) g_mainTid=GetCurrentThreadId();
   long long prev=g_frameT; g_frameT=now;
-  if(prev && now-prev>g_qfreq/25 && !g_hitchB){ g_hitchA=prev; g_hitchB=now; } }   /* > 40 ms */
+  if(prev && now-prev>g_qfreq/25 && now-prev<g_qfreq*2 && !g_hitchB){   /* 40 ms .. 2 s (longer = loading) */ g_hitchA=prev; g_hitchB=now; } }   /* > 40 ms */
 static int inText(unsigned v){ return v>0x401000 && v<0xF82000; }
 static void dumpHitch(void){
   long long a=g_hitchA, b=g_hitchB; unsigned n=g_nsamp;
@@ -476,6 +476,16 @@ static void dumpHitch(void){
   for(int r=0;r<12;r++){ int best=-1; for(int j=0;j<ns;j++) if(sc[j]&&(best<0||sc[j]>sc[best])) best=j; if(best<0) break;
     o+=wsprintfA(buf+o," %X<%X<%X<%X(%u)",sig[best][0],sig[best][1],sig[best][2],sig[best][3],sc[best]); sc[best]=0; if(o>1600) break; }
   logf_(buf);
+}
+/* Frame clock: the game's frame timer 0xAC82B0 is called once per frame from 0x46FBE2. */
+typedef int (__fastcall *FrameFn)(void*,void*,int,int,int);
+static int __fastcall FrameTimer(void* c,void* e,int a,int b,int d){ int r=((FrameFn)0x00AC82B0)(c,e,a,b,d); frameTick(); return r; }
+static void installFrameClock(void){
+  QueryPerformanceFrequency(&g_qfreq); if(g_qfreq<=0) g_qfreq=1;
+  BYTE* c=(BYTE*)0x0046FBE2;
+  if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x00AC82B0u){ logf_("[sampler] frame timer call not found"); return; }
+  DWORD old; VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)FrameTimer-(int)(c+5);
+  VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5);
 }
 static DWORD __stdcall sampler(void* x){
   QueryPerformanceFrequency(&g_qfreq); static unsigned ctx[0x2CC/4]; HANDLE th=0; int nh=0;
@@ -498,9 +508,6 @@ static DWORD __stdcall sampler(void* x){
 }
 #endif
 static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow();
-#ifdef SAMPLER
-  if(g_profile>=3 && RET()==0x00885B63) frameTick();
-#endif
   int r=eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; paddr(P_DIFF,t,RET()); return r; }
 static int __fastcall GuardReward(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origRewardType(lk,edx,root,ev,car):0; paddr(P_REWARD,t,RET()); return r; }
 static int __fastcall GuardMinDiff(void* lk,void* edx,void* root,int ev){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origMinDiff(lk,edx,root,ev):-1; paddr(P_MINDIFF,t,RET()); return r; }
@@ -846,14 +853,14 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 2). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 3). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
       long long freq=1; QueryPerformanceFrequency(&freq); if(freq<=0) freq=1;
       g_slowTicks=freq/1000;   /* [slow] lines for any single hook call over 1 ms */
 #ifdef SAMPLER
-      if(g_profile>=3){ CreateThread(0,0,sampler,0,0,0); logf_("[sampler] on"); }
+      if(g_profile>=3){ installFrameClock(); CreateThread(0,0,sampler,0,0,0); logf_("[sampler] on"); }
 #endif
       for(int k=0;;k++){
         if(g_allEvents && !g_origView && k%(g_nOrig?20:3)==0) patchEvents();
