@@ -15,6 +15,6 @@ mkdir -p build dist
 mkdir -p build/crt
 echo "" | "$CC" -x c -c - -o build/crt/crtbegin.o
 cp build/crt/crtbegin.o build/crt/crtend.o
-"$CC" -B build/crt/ -O2 -mno-sse -Wno-misleading-indentation -fno-stack-protector -Wall -Wno-unused-function -Wno-unused-variable \
+"$CC" $EXTRA_CFLAGS -B build/crt/ -O2 -mno-sse -Wno-misleading-indentation -fno-stack-protector -Wall -Wno-unused-function -Wno-unused-variable \
   -shared -static-libgcc -s -o dist/OpenRaces.asi src/OpenRaces.c build/OpenRaces.res.o -luser32 -lkernel32
 echo "built dist/OpenRaces.asi"

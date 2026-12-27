@@ -35,6 +35,10 @@ API BOOL QueryPerformanceCounter(long long*); API BOOL QueryPerformanceFrequency
 API void* AddVectoredExceptionHandler(unsigned long,long(__stdcall*)(void*));
 typedef struct { void* BaseAddress; void* AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State; DWORD Protect; DWORD Type; } MBI;
 API SIZE_T VirtualQuery(const void*,MBI*,SIZE_T);
+#ifdef SAMPLER
+API DWORD GetCurrentThreadId(void); API HANDLE OpenThread(DWORD,BOOL,DWORD); API DWORD SuspendThread(HANDLE);
+API DWORD ResumeThread(HANDLE); API BOOL GetThreadContext(HANDLE,void*); API BOOL SwitchToThread(void);
+#endif
 __declspec(dllimport) int __cdecl wsprintfA(char*,const char*,...);
 
 int _fltused=0;
@@ -443,7 +447,61 @@ static int eventKnown(void* lk,int ev){ int out[2]={0,0}; if(!lk) return 0;
   if(h!=*(unsigned*)((BYTE*)lk+0x11C) && h!=g_okHandle){ if(!readable((void*)h)) return 0; g_okHandle=h; }
   return *(unsigned*)(h+0x28)!=0; }
 #define RET() ((unsigned)__builtin_return_address(0))
-static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; paddr(P_DIFF,t,RET()); return r; }
+#ifdef SAMPLER
+/* Diagnostic sampling profiler (test builds only, Profile=3). The racer AI calls the difficulty check
+   (from 0x885B63) every frame in a race; a long gap between those calls is a hitch. A second thread
+   samples where the main thread is ~1000 times a second, and on a hitch the samples inside it are logged. */
+typedef struct { long long t; unsigned eip, c1, c2, c3; } Sample;
+#define NSAMP 4096
+static Sample g_samp[NSAMP]; static volatile unsigned g_nsamp=0;
+static volatile DWORD g_mainTid=0; static volatile long long g_frameT=0, g_hitchA=0, g_hitchB=0; static long long g_qfreq=1;
+static void frameTick(void){ long long now; QueryPerformanceCounter(&now);
+  if(!g_mainTid) g_mainTid=GetCurrentThreadId();
+  long long prev=g_frameT; g_frameT=now;
+  if(prev && now-prev>g_qfreq/25 && !g_hitchB){ g_hitchA=prev; g_hitchB=now; } }   /* > 40 ms */
+static int inText(unsigned v){ return v>0x401000 && v<0xF82000; }
+static void dumpHitch(void){
+  long long a=g_hitchA, b=g_hitchB; unsigned n=g_nsamp;
+  static unsigned key[64], cnt[64]; int nk=0, tot=0;
+  static unsigned sig[48][4], sc[48]; int ns=0;
+  for(unsigned i=(n>NSAMP?n-NSAMP:0);i<n;i++){ Sample* x=&g_samp[i%NSAMP]; if(x->t<a||x->t>b) continue; tot++;
+    unsigned k=x->eip&~0xFu; int j; for(j=0;j<nk;j++) if(key[j]==k){cnt[j]++;break;} if(j==nk&&nk<64){key[nk]=k;cnt[nk++]=1;}
+    for(j=0;j<ns;j++) if(sig[j][0]==k&&sig[j][1]==x->c1&&sig[j][2]==x->c2&&sig[j][3]==x->c3){sc[j]++;break;}
+    if(j==ns&&ns<48){sig[ns][0]=k;sig[ns][1]=x->c1;sig[ns][2]=x->c2;sig[ns][3]=x->c3;sc[ns++]=1;} }
+  char buf[1800]; int o=0; DWORD t=GetTickCount()-g_t0;
+  o+=wsprintfA(buf+o,"[hitch %u.%us] frame took %u ms, %d samples. where:",t/1000,(t%1000)/100,(unsigned)((b-a)*1000/g_qfreq),tot);
+  for(int r=0;r<10;r++){ int best=-1; for(int j=0;j<nk;j++) if(cnt[j]&&(best<0||cnt[j]>cnt[best])) best=j; if(best<0) break;
+    o+=wsprintfA(buf+o," %X(%u)",key[best],cnt[best]); cnt[best]=0; }
+  o+=wsprintfA(buf+o," | stacks:");
+  for(int r=0;r<12;r++){ int best=-1; for(int j=0;j<ns;j++) if(sc[j]&&(best<0||sc[j]>sc[best])) best=j; if(best<0) break;
+    o+=wsprintfA(buf+o," %X<%X<%X<%X(%u)",sig[best][0],sig[best][1],sig[best][2],sig[best][3],sc[best]); sc[best]=0; if(o>1600) break; }
+  logf_(buf);
+}
+static DWORD __stdcall sampler(void* x){
+  QueryPerformanceFrequency(&g_qfreq); static unsigned ctx[0x2CC/4]; HANDLE th=0; int nh=0;
+  for(;;){
+    if(!g_mainTid){ Sleep(200); continue; }
+    if(!th){ th=OpenThread(0x0002|0x0008|0x0040,0,g_mainTid); if(!th){ Sleep(1000); continue; } logf_("[sampler] attached to the game thread"); }
+    long long now; QueryPerformanceCounter(&now);
+    if(g_hitchB){ if(nh<60){ dumpHitch(); nh++; } g_hitchB=0; }
+    if(!g_frameT || now-g_frameT>g_qfreq){ Sleep(50); continue; }      /* not racing: idle */
+    if(SuspendThread(th)!=(DWORD)-1){
+      ctx[0]=0x10003;  /* CONTEXT_i386 | CONTROL | INTEGER */
+      Sample* sm=&g_samp[g_nsamp%NSAMP];
+      if(GetThreadContext(th,ctx)){ unsigned eip=ctx[0xB8/4], esp=ctx[0xC4/4]; unsigned c[3]={0,0,0}; int k=0;
+        for(unsigned q=esp;q<esp+0x600&&k<3;q+=4){ unsigned v=*(unsigned*)q; if(inText(v)) c[k++]=v; }
+        sm->t=now; sm->eip=eip; sm->c1=c[0]; sm->c2=c[1]; sm->c3=c[2]; g_nsamp++; }
+      ResumeThread(th); }
+    long long until=now+g_qfreq/1000; do{ SwitchToThread(); QueryPerformanceCounter(&now); }while(now<until);
+  }
+  return 0;
+}
+#endif
+static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow();
+#ifdef SAMPLER
+  if(g_profile>=3 && RET()==0x00885B63) frameTick();
+#endif
+  int r=eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; paddr(P_DIFF,t,RET()); return r; }
 static int __fastcall GuardReward(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origRewardType(lk,edx,root,ev,car):0; paddr(P_REWARD,t,RET()); return r; }
 static int __fastcall GuardMinDiff(void* lk,void* edx,void* root,int ev){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origMinDiff(lk,edx,root,ev):-1; paddr(P_MINDIFF,t,RET()); return r; }
 static void installEventFixes(void){
@@ -788,12 +846,15 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 1). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 2). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
       long long freq=1; QueryPerformanceFrequency(&freq); if(freq<=0) freq=1;
       g_slowTicks=freq/1000;   /* [slow] lines for any single hook call over 1 ms */
+#ifdef SAMPLER
+      if(g_profile>=3){ CreateThread(0,0,sampler,0,0,0); logf_("[sampler] on"); }
+#endif
       for(int k=0;;k++){
         if(g_allEvents && !g_origView && k%(g_nOrig?20:3)==0) patchEvents();
         if(g_profile && k%100==99){ perfReport(freq); if(g_profile>=2) siteReport(freq); }
