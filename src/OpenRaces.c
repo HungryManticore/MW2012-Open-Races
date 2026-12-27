@@ -99,12 +99,22 @@ static int isLocalPlayerSlot(BYTE* self,int slot){
 static int readable(void* p){ MBI m;
   return VirtualQuery(p,&m,sizeof m)&&m.State==0x1000&&!(m.Protect&0x101)&&m.Protect!=1; }
 /* Optional timing counters (Profile=1 in the ini): calls, total and worst time per hook, logged every 10 s. */
-enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_N };
-static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch"};
+enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_DIFF, P_MINDIFF, P_REWARD, P_MEMBER, P_AWARD, P_SETSLOT, P_PREMAP, P_INTRO, P_N };
+static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch",
+  "eventDifficulty","eventMinDifficulty","eventReward","eventMember","award","setSlotCar","racerSetup","raceIntro"};
 typedef struct { unsigned n; long long tot, max; } Perf;
 static Perf g_perf[P_N]; static int g_profile=0; static unsigned g_rebuildAsked=0, g_rebuildSkipped=0;
 static long long pnow(void){ long long t=0; if(g_profile) QueryPerformanceCounter(&t); return t; }
-static void padd(int i,long long t0){ if(!g_profile) return; long long d=pnow()-t0; Perf* p=&g_perf[i]; p->n++; p->tot+=d; if(d>p->max) p->max=d; }
+/* Callers of each hook (return addresses into the game), so a burst of calls can be traced to the game code behind it. */
+#define NCALLER 6
+static unsigned g_caller[P_N][NCALLER], g_callerN[P_N][NCALLER];
+static long long g_slowTicks=0; static int g_nSlow=0;
+static void logf_(const char* s);
+static void paddr(int i,long long t0,unsigned ret){ if(!g_profile) return; long long d=pnow()-t0; Perf* p=&g_perf[i]; p->n++; p->tot+=d; if(d>p->max) p->max=d;
+  if(ret){ int k; for(k=0;k<NCALLER;k++){ if(g_caller[i][k]==ret){ g_callerN[i][k]++; break; } if(!g_caller[i][k]){ g_caller[i][k]=ret; g_callerN[i][k]=1; break; } } }
+  if(g_slowTicks && d>g_slowTicks && g_nSlow<40){ char b[160]; g_nSlow++; DWORD t=GetTickCount();
+    wsprintfA(b,"[slow] %s took %u us (called from %08X)",kPerfName[i],(unsigned)(d*1000/(g_slowTicks)),ret); logf_(b); } }
+static void padd(int i,long long t0){ paddr(i,t0,0); }
 #define MAXSLOT 32
 #define MW_AI_PROFILE 0x001601B1
 static int g_slotOrig[MAXSLOT], g_slotNew[MAXSLOT], g_slotPaint[MAXSLOT]; static DWORD g_slotTime[MAXSLOT];
@@ -125,7 +135,9 @@ static void refreshRecord(BYTE* rec,void* game){
   ((RecRefreshFn)0x0068E000)(rec,0,game);
 }
 static void* volatile g_game=0;
-void __cdecl premap(int* idp,BYTE* rec,void* game){
+static void premap_(int* idp,BYTE* rec,void* game);
+void __cdecl premap(int* idp,BYTE* rec,void* game){ long long t=pnow(); premap_(idp,rec,game); padd(P_PREMAP,t); }
+static void premap_(int* idp,BYTE* rec,void* game){
   if(game) g_game=game;
   if(!idp) return;
   int id=*idp; char b[200];
@@ -158,7 +170,10 @@ __asm__(".globl _PmStub\n_PmStub:\n"
   "  movl (%edi),%edx\n  movl 0x24(%esp),%ecx\n  movl (%eax),%eax\n"
   "  jmp *_g_pmRet\n");
 
+static int HookSet_(void* self,void* edx,int slot,int id,int livery,int flag);
 static int __fastcall HookSet(void* self,void* edx,int slot,int id,int livery,int flag){
+  long long t=pnow(); int r=HookSet_(self,edx,slot,id,livery,flag); paddr(P_SETSLOT,t,(unsigned)__builtin_return_address(0)); return r; }
+static int HookSet_(void* self,void* edx,int slot,int id,int livery,int flag){
   char b[256];
   if(slot<0||slot>=MAXSLOT) return g_origSet(self,edx,slot,id,livery,flag);
   if(slot==0 || isLocalPlayerSlot((BYTE*)self,slot)){
@@ -249,7 +264,9 @@ __asm__(".globl _PreStub\n_PreStub:\n"
 #define INTRO_ADDR 0x00850EAB
 static const BYTE kExpIntro[12]={0x8B,0x51,0x2C,0x8B,0x84,0x24,0xBC,0x00,0x00,0x00,0x89,0x10};
 volatile unsigned g_introRet=0x00850EB5;
-int __cdecl mapIntroCar(int car){
+static int mapIntroCar_(int car);
+int __cdecl mapIntroCar(int car){ long long t=pnow(); int r=mapIntroCar_(car); padd(P_INTRO,t); return r; }
+static int mapIntroCar_(int car){
   if(!g_seqFixOn || !g_enabled) return car;
   DWORD now=GetTickCount();
   for(int i=0;i<g_npm;i++) if(g_pm[i].orig==car && g_pm[i].now_ && g_pm[i].now_!=car && now-g_pm[i].t<600000){
@@ -358,7 +375,9 @@ static int patchEvents(void){ long long t0=pnow(); int r=patchEvents_(); padd(P_
 typedef void (__fastcall *AwardFn)(void*,void*);
 typedef int* (__fastcall *LookupFn)(void*,void*,int*,int);
 static AwardFn g_origAward;
-static void __fastcall HookAward(void* self,void* edx){
+static void HookAward_(void* self,void* edx);
+static void __fastcall HookAward(void* self,void* edx){ long long t=pnow(); HookAward_(self,edx); paddr(P_AWARD,t,(unsigned)__builtin_return_address(0)); }
+static void HookAward_(void* self,void* edx){
   BYTE* me=(BYTE*)self; char b[200];
   int ev=*(int*)(me+0x2CE0), cnt=*(int*)(me+0x38B4);
   if(g_allEvents && ev && cnt>0 && g_nOrig){
@@ -406,7 +425,7 @@ static void __fastcall MyCarEvents(BYTE* self,void* edx,BYTE* out,int car){
     int member = o ? inOrig(o,car) : tableMember(self,key,car);
     if(member && ev[0xEA]){ int c=*(int*)(out+0x28); if(c!=10){ ((BYTE**)out)[c]=ev; *(int*)(out+0x28)=c+1; } }
   }
-  padd(P_CAREVENTS,t0);
+  paddr(P_CAREVENTS,t0,(unsigned)__builtin_return_address(0));
 }
 /* Guards: these per-event lookups crash if asked about an event the game has no data for. */
 typedef int (__fastcall *Ev3Fn)(void*,void*,void*,int,int);
@@ -423,9 +442,10 @@ static int eventKnown(void* lk,int ev){ int out[2]={0,0}; if(!lk) return 0;
   unsigned h=(unsigned)out[0]; if(!h) return 0;
   if(h!=*(unsigned*)((BYTE*)lk+0x11C) && h!=g_okHandle){ if(!readable((void*)h)) return 0; g_okHandle=h; }
   return *(unsigned*)(h+0x28)!=0; }
-static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ return eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; }
-static int __fastcall GuardReward(void* lk,void* edx,void* root,int ev,int car){ return eventKnown(lk,ev)?g_origRewardType(lk,edx,root,ev,car):0; }
-static int __fastcall GuardMinDiff(void* lk,void* edx,void* root,int ev){ return eventKnown(lk,ev)?g_origMinDiff(lk,edx,root,ev):-1; }
+#define RET() ((unsigned)__builtin_return_address(0))
+static int __fastcall GuardDiff(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origDiff(lk,edx,root,ev,car):-1; paddr(P_DIFF,t,RET()); return r; }
+static int __fastcall GuardReward(void* lk,void* edx,void* root,int ev,int car){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origRewardType(lk,edx,root,ev,car):0; paddr(P_REWARD,t,RET()); return r; }
+static int __fastcall GuardMinDiff(void* lk,void* edx,void* root,int ev){ long long t=pnow(); int r=eventKnown(lk,ev)?g_origMinDiff(lk,edx,root,ev):-1; paddr(P_MINDIFF,t,RET()); return r; }
 static void installEventFixes(void){
   static const BYTE pre[7]={0x8B,0x44,0x24,0x08,0x83,0xEC,0x08};
   static const BYTE ce[6]={0x83,0xEC,0x0C,0x55,0x8B,0xE9};
@@ -483,8 +503,11 @@ static void HookNewFlags_(void* self){
 /* membership check 0x6ECA10 (this, key, car, flag): Easydrive UI gets the original answer */
 typedef BYTE (__fastcall *Member3Fn)(void*,void*,int,int,int);
 static Member3Fn g_origMember2;
+static BYTE HookMember2_(void* self,void* edx,int key,int car,int flag,unsigned ret);
 static BYTE __fastcall HookMember2(void* self,void* edx,int key,int car,int flag){
-  unsigned ret=(unsigned)__builtin_return_address(0);
+  unsigned ret=(unsigned)__builtin_return_address(0); long long t=pnow();
+  BYTE r=HookMember2_(self,edx,key,car,flag,ret); paddr(P_MEMBER,t,ret); return r; }
+static BYTE HookMember2_(void* self,void* edx,int key,int car,int flag,unsigned ret){
 #ifdef EVENT_DIAG
   { int seen=0; for(int i=0;i<g_nCallers;i++) if(g_callers[i]==ret){seen=1;break;}
     if(!seen && g_nCallers<64){ char b[96]; g_callers[g_nCallers++]=ret; wsprintfA(b,"[diag] membership check called from %08X",ret); logf_(b); } }
@@ -710,13 +733,15 @@ static void path(char* out,const char* ext){
 }
 
 static void perfReport(long long freq){
-  char b[640]; int o=0; DWORD t=(GetTickCount()-g_t0)/1000;
+  char b[2048]; int o=0; DWORD t=(GetTickCount()-g_t0)/1000;
   o+=wsprintfA(b+o,"[perf %us] rebuilds asked %u, avoided %u |",t,g_rebuildAsked,g_rebuildSkipped);
   for(int i=0;i<P_N;i++){ Perf p=g_perf[i]; if(!p.n) continue;
     unsigned avg=(unsigned)(p.tot*1000000/freq/p.n), mx=(unsigned)(p.max*1000000/freq);
-    o+=wsprintfA(b+o," %s %u calls avg %uus max %uus |",kPerfName[i],p.n,avg,mx); }
+    o+=wsprintfA(b+o," %s %u calls avg %uus max %uus",kPerfName[i],p.n,avg,mx);
+    if(g_caller[i][0]){ o+=wsprintfA(b+o," from"); for(int k=0;k<NCALLER&&g_caller[i][k];k++) o+=wsprintfA(b+o," %X(%u)",g_caller[i][k],g_callerN[i][k]); }
+    o+=wsprintfA(b+o," |"); if(o>1700) break; }
   logf_(b);
-  for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; } g_rebuildAsked=g_rebuildSkipped=0;
+  for(int i=0;i<P_N;i++){ g_perf[i].n=0; g_perf[i].tot=0; g_perf[i].max=0; for(int k=0;k<NCALLER;k++) g_caller[i][k]=g_callerN[i][k]=0; } g_rebuildAsked=g_rebuildSkipped=0;
 }
 
 /* Crash report: logs the first few hard exceptions (address, registers, return addresses on the stack),
@@ -763,11 +788,12 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.1). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 1). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
       long long freq=1; QueryPerformanceFrequency(&freq); if(freq<=0) freq=1;
+      g_slowTicks=freq/1000;   /* [slow] lines for any single hook call over 1 ms */
       for(int k=0;;k++){
         if(g_allEvents && !g_origView && k%(g_nOrig?20:3)==0) patchEvents();
         if(g_profile && k%100==99){ perfReport(freq); if(g_profile>=2) siteReport(freq); }
