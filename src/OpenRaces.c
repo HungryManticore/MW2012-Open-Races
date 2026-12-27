@@ -103,9 +103,9 @@ static int isLocalPlayerSlot(BYTE* self,int slot){
 static int readable(void* p){ MBI m;
   return VirtualQuery(p,&m,sizeof m)&&m.State==0x1000&&!(m.Protect&0x101)&&m.Protect!=1; }
 /* Optional timing counters (Profile=1 in the ini): calls, total and worst time per hook, logged every 10 s. */
-enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_DIFF, P_MINDIFF, P_REWARD, P_MEMBER, P_AWARD, P_SETSLOT, P_PREMAP, P_INTRO, P_N };
+enum { P_PLACE, P_PLACE_GAME, P_UPDATE, P_CAREVENTS, P_NEWFLAGS, P_PATCH, P_DIFF, P_MINDIFF, P_REWARD, P_MEMBER, P_AWARD, P_SETSLOT, P_PREMAP, P_INTRO, P_STATS, P_N };
 static const char* kPerfName[P_N]={"markers(total)","markers(game part)","markerUpdate","carEvents","newFlags","eventPatch",
-  "eventDifficulty","eventMinDifficulty","eventReward","eventMember","award","setSlotCar","racerSetup","raceIntro"};
+  "eventDifficulty","eventMinDifficulty","eventReward","eventMember","award","setSlotCar","racerSetup","raceIntro","progressPass"};
 typedef struct { unsigned n; long long tot, max; } Perf;
 static Perf g_perf[P_N]; static int g_profile=0; static unsigned g_rebuildAsked=0, g_rebuildSkipped=0;
 static long long pnow(void){ long long t=0; if(g_profile) QueryPerformanceCounter(&t); return t; }
@@ -597,6 +597,25 @@ static BYTE HookMember2_(void* self,void* edx,int key,int car,int flag,unsigned 
   if(ret==0x00806E15){ OrigRec* o=origFor(key); if(o) return (BYTE)(inOrig(o,car)?1:0); }
   return g_origMember2(self,edx,key,car,flag);
 }
+/* Progress/statistics pass 0x6FEE20 (only caller: 0x7073E2). For every event not yet completed it loops
+   over every car in the event's car list and does heavy work per car. With every event open to every car
+   that is ~20x the work (~30 ms), and the game reruns it when some stats change, e.g. when you hit a
+   racer: a hitch. Let it see the original car lists, as in the unmodded game. */
+#define STATS_CALL 0x007073E2
+typedef int (__fastcall *Stats0Fn)(void*,void*);
+static int __fastcall StatsPass(void* self,void* edx){
+  long long t=pnow();
+  g_origView=1; setView(1);
+  int r=((Stats0Fn)0x006FEE20)(self,edx);
+  setView(0); g_origView=0;
+  paddr(P_STATS,t,0); return r;
+}
+static void installStatsHook(void){
+  BYTE* c=(BYTE*)STATS_CALL;
+  if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x006FEE20u){ logf_("[events] progress pass call not found - not redirected"); return; }
+  DWORD old; VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)StatsPass-(int)(c+5);
+  VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5);
+}
 static void installViewHooks(void){
   static const BYTE nf[5]={0x83,0xEC,0x2C,0x53,0x55};
   static const BYTE mb[9]={0x8B,0x41,0x7C,0x8B,0x89,0x80,0x00,0x00,0x00};
@@ -781,6 +800,7 @@ static void installEvents(void){
   g_origAward=(AwardFn)hook(w,5,(void*)HookAward);
   installEventFixes();
   installViewHooks();
+  installStatsHook();
   installMarkerHooks();
 }
 
@@ -870,7 +890,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 4). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2 test 5). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
