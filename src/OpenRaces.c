@@ -678,8 +678,16 @@ static struct { int ev, loc; signed char k; } g_spread[SPREAD_MAX]; static int g
 static float g_spreadBuf[SPREAD_MAX][12];
 static volatile int g_ctxArmed=0, g_ctxLoc=0, g_ctxIdx=-1;
 static unsigned g_spreadRet[24]; static int g_nSpreadRet=0;
+static void buildSpread(BYTE* lk,BYTE** arr,int n);
+static BYTE** g_spreadArr=0; static int g_spreadN=0;
 static int spreadFind(int ev){ for(int i=0;i<g_nSpread;i++) if(g_spread[i].ev==ev) return i; return -1; }
 static int* __fastcall HookEvLoc(void* lk,void* edx,int* out,int ev){
+  /* Group the events the first time the game asks for any event's location (and again if the list changes):
+     the game caches start-zone positions when it creates them, often before any marker is built. */
+  if(g_spreadOn && lk){ BYTE* h=*(BYTE**)((BYTE*)lk+0x11C);
+    if(h){ BYTE* data=*(BYTE**)(h+0x28)+*(unsigned*)((BYTE*)lk+0x120);
+      BYTE** arr=*(BYTE***)(data+0x10); int n=*(unsigned short*)(data+0x14);
+      if(arr && n>0 && n<=1024 && (arr!=g_spreadArr || n!=g_spreadN)) buildSpread((BYTE*)lk,arr,n); } }
   int* r=g_origEvLoc(lk,edx,out,ev);
   g_ctxArmed=0;
   if(g_nSpread && out && out[0]){ int i=spreadFind(ev);
@@ -712,7 +720,6 @@ static float* __fastcall HookPos(void* mgr,void* edx,int id){
   return c;
 }
 /* Group the events by location id once per event list. */
-static BYTE** g_spreadArr=0; static int g_spreadN=0;
 static void buildSpread(BYTE* lk,BYTE** arr,int n){
   if(!g_spreadOn || !g_origEvLoc || (arr==g_spreadArr && n==g_spreadN)) return;
   g_spreadArr=arr; g_spreadN=n; g_nSpread=0;
@@ -979,7 +986,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 2). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 3). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
