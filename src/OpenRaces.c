@@ -540,13 +540,8 @@ static void installEventFixes(void){
   hook(c,6,(void*)MyCarEvents);
 }
 
-/* Show the original lists while some game code runs (Easydrive / "NEW" flags), then expand again. */
+/* Set while a pass runs on the original lists, so the background patcher leaves the table alone. */
 static volatile int g_origView=0;
-static void setView(int original){
-  for(int i=0;i<g_nOrig;i++){ OrigRec* o=&g_orig[i]; if(!o->rec||!o->myArr) continue;
-    if(original){ *(unsigned short*)(o->rec+0x14)=(unsigned short)o->n; *(BYTE**)(o->rec+0x10)=o->origArr; }
-    else        { *(BYTE**)(o->rec+0x10)=o->myArr;  *(unsigned short*)(o->rec+0x14)=(unsigned short)o->myN; } }
-}
 typedef void (__fastcall *Thiscall0)(void*,void*);
 static Thiscall0 g_origNewFlags;
 /* After the game refreshes the car's event state (map + "NEW" flags) on the expanded lists,
@@ -603,12 +598,29 @@ static BYTE HookMember2_(void* self,void* edx,int key,int car,int flag,unsigned 
    racer: a hitch. Let it see the original car lists, as in the unmodded game. */
 #define STATS_CALL 0x007073E2
 typedef int (__fastcall *Stats0Fn)(void*,void*);
+/* The swap works on the table this pass reads ([[self+0x7C]+0x28]+[self+0x80]), taken fresh each time, and
+   only on records that still hold our expanded list. Saved record pointers can be stale: after a loading
+   screen the game rebuilds the table, and writing through an old pointer corrupts whatever is there now. */
+#define MAXSWAP 256
+static BYTE* g_swapRec[MAXSWAP]; static OrigRec* g_swapO[MAXSWAP];
 static int __fastcall StatsPass(void* self,void* edx){
-  long long t=pnow();
-  g_origView=1; setView(1);
-  int r=((Stats0Fn)0x006FEE20)(self,edx);
-  setView(0); g_origView=0;
-  paddr(P_STATS,t,0); return r;
+  long long t=pnow(); int ns=0;
+  BYTE* me=(BYTE*)self; BYTE* h=*(BYTE**)(me+0x7C);
+  BYTE* tbl=h?*(BYTE**)(h+0x28)+*(unsigned*)(me+0x80):0;
+  if(tbl && g_nOrig){
+    g_origView=1;
+    BYTE** recs=*(BYTE***)(tbl+0x10); int n=*(unsigned short*)(tbl+0x14);
+    for(int i=0;i<n && ns<MAXSWAP;i++){ BYTE* r=recs[i]; if(!r) continue;
+      OrigRec* o=origFor(*(int*)(r+0xC));
+      if(!o || !o->myArr || *(BYTE**)(r+0x10)!=o->myArr) continue;           /* not ours: leave it alone */
+      *(unsigned short*)(r+0x14)=(unsigned short)o->n; *(BYTE**)(r+0x10)=o->origArr;  /* shrink count first */
+      g_swapRec[ns]=r; g_swapO[ns]=o; ns++; } }
+  int res=((Stats0Fn)0x006FEE20)(self,edx);
+  for(int i=0;i<ns;i++){ BYTE* r=g_swapRec[i]; OrigRec* o=g_swapO[i];
+    if(*(BYTE**)(r+0x10)!=o->origArr) continue;
+    *(BYTE**)(r+0x10)=o->myArr; *(unsigned short*)(r+0x14)=(unsigned short)o->myN; }   /* pointer first, then grow */
+  g_origView=0;
+  paddr(P_STATS,t,0); return res;
 }
 static void installStatsHook(void){
   BYTE* c=(BYTE*)STATS_CALL;
@@ -890,7 +902,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.2). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.3). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
