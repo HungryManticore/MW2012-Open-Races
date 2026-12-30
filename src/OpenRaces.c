@@ -662,28 +662,83 @@ static BYTE* eventData(BYTE* root,BYTE** lkOut){
   unsigned h=*(unsigned*)(lk+0x11C), off=*(unsigned*)(lk+0x120);
   *lkOut=lk; return (BYTE*)(*(unsigned*)(h+0x28)+off);
 }
-/* Diagnostic: list events whose start points (almost) coincide, with their location ids and raw location data. */
-static int g_overlapLogged=0;
-static void logOverlaps(BYTE* lk,BYTE** arr,int n){
-  if(g_overlapLogged) return;
-  { int ok=0; for(int i=0;i<n;i++) ok+=g_ev[i].ok; if(ok<n*9/10) return; }   /* positions not all known yet */
-  g_overlapLogged=1;
-  void* posMgr=*(void**)0x010EDAF0; if(!posMgr) return;
-  char b[700]; int pairs=0;
-  for(int i=0;i<n;i++) for(int j=i+1;j<n;j++){
-    EvPos* a=&g_ev[i]; EvPos* c=&g_ev[j]; if(!a->ok||!c->ok) continue;
-    float dx=a->p[0]-c->p[0], dy=a->p[1]-c->p[1], dz=a->p[2]-c->p[2]; if(dx*dx+dy*dy+dz*dz>25.0f) continue;
-    pairs++; if(pairs>12) continue;
-    for(int k=0;k<2;k++){ int idx=k?j:i; int id=*(int*)(arr[idx]+0x18); int out[2]={0,0};
-      ((EvLocFn)0x006E56F0)(lk,0,out,id); float* p=((PosFn)0x0053C020)(posMgr,0,out[0]);
-      int o=wsprintfA(b,"[overlap %d%c] event %d (rec %08X) location %d at %08X:",pairs,k?'b':'a',id,(unsigned)arr[idx],out[0],(unsigned)p);
-      for(int f=0;f<12 && p;f++){ int v=(int)(p[f]*100.0f); o+=wsprintfA(b+o," %s%d.%02d",v<0?"-":"",(v<0?-v:v)/100,(v<0?-v:v)%100); }
-      logf_(b); } }
-  wsprintfA(b,"[overlap] %d pairs of events start within 5 m of each other (of %d events)",pairs,n); logf_(b);
+/* ---- Events that share a start point ----
+   The game reuses one location record for several events meant for different cars, so with every event
+   open they stack on the same spot. Each event in such a group gets its own start point, moved along the
+   road (the location's facing direction) by SPREAD_STEP metres per event: 0, +s, -s, +2s, ...
+   How: the game looks an event's location up with 0x6E56F0 (event -> location id) and then turns the id
+   into a position with 0x53C020. When 0x6E56F0 answers for a spread event, the next 0x53C020 call for that
+   id returns a shifted copy of the location record instead of the shared one. */
+#define SPREAD_MAX 512
+typedef int* (__fastcall *EvLocFn2)(void*,void*,int*,int);
+typedef float* (__fastcall *PosFn2)(void*,void*,int);
+static EvLocFn2 g_origEvLoc; static PosFn2 g_origPos;
+static int g_spreadOn=1; static float g_spreadStep=10.0f;
+static struct { int ev, loc; signed char k; } g_spread[SPREAD_MAX]; static int g_nSpread=0;
+static float g_spreadBuf[SPREAD_MAX][12];
+static volatile int g_ctxArmed=0, g_ctxLoc=0, g_ctxIdx=-1;
+static unsigned g_spreadRet[24]; static int g_nSpreadRet=0;
+static int spreadFind(int ev){ for(int i=0;i<g_nSpread;i++) if(g_spread[i].ev==ev) return i; return -1; }
+static int* __fastcall HookEvLoc(void* lk,void* edx,int* out,int ev){
+  int* r=g_origEvLoc(lk,edx,out,ev);
+  g_ctxArmed=0;
+  if(g_nSpread && out && out[0]){ int i=spreadFind(ev);
+    if(i>=0 && g_spread[i].k && g_spread[i].loc==out[0]){ g_ctxLoc=out[0]; g_ctxIdx=i; g_ctxArmed=1;
+      unsigned ret=(unsigned)__builtin_return_address(0);
+      if(g_nSpreadRet<24){ int k; for(k=0;k<g_nSpreadRet;k++) if(g_spreadRet[k]==ret) break;
+        if(k==g_nSpreadRet){ g_spreadRet[g_nSpreadRet++]=ret; char b[96]; wsprintfA(b,"[spread] start point read by game code at %08X",ret); logf_(b); } } } }
+  return r;
+}
+/* facing direction of a location record, in the ground plane; 0 if the layout is not recognised */
+static int locForward(const float* f,float* fx,float* fz){
+  float q=f[5]*f[5]+f[6]*f[6]+f[7]*f[7]+f[8]*f[8];
+  if(q>0.98f && q<1.02f && f[5]>-0.05f && f[5]<0.05f && f[7]>-0.05f && f[7]<0.05f){       /* quaternion (0,y,0,w): rotation about the up axis */
+    float y=f[6], w=f[8]; *fx=2.0f*w*y; *fz=1.0f-2.0f*y*y; return 1; }
+  float d=f[5]*f[5]+f[6]*f[6]+f[7]*f[7];
+  if(d>0.98f && d<1.02f){ float l=f[5]*f[5]+f[7]*f[7]; if(l<0.5f) return 0;   /* direction vector */
+    float inv=1.0f; { float x=l; float g=1.0f; for(int it=0;it<6;it++) g=0.5f*(g+x/g); inv=1.0f/g; }
+    *fx=f[5]*inv; *fz=f[7]*inv; return 1; }
+  return 0;
+}
+static float* __fastcall HookPos(void* mgr,void* edx,int id){
+  float* p=g_origPos(mgr,edx,id);
+  if(!g_ctxArmed) return p;
+  g_ctxArmed=0;
+  int i=g_ctxIdx; if(!p || id!=g_ctxLoc || i<0 || i>=g_nSpread) return p;
+  float fx,fz; if(!locForward(p,&fx,&fz)) return p;
+  int k=g_spread[i].k; float d=g_spreadStep*(float)((k+1)/2)*((k&1)?1.0f:-1.0f);
+  float* c=g_spreadBuf[i]; for(int j=0;j<12;j++) c[j]=p[j];
+  c[0]+=fx*d; c[2]+=fz*d;
+  return c;
+}
+/* Group the events by location id once per event list. */
+static BYTE** g_spreadArr=0; static int g_spreadN=0;
+static void buildSpread(BYTE* lk,BYTE** arr,int n){
+  if(!g_spreadOn || !g_origEvLoc || (arr==g_spreadArr && n==g_spreadN)) return;
+  g_spreadArr=arr; g_spreadN=n; g_nSpread=0;
+  static int loc[1024]; if(n>1024) n=1024;
+  for(int i=0;i<n;i++){ int out[2]={0,0}; g_origEvLoc(lk,0,out,*(int*)(arr[i]+0x18)); loc[i]=out[0]; }
+  int groups=0;
+  for(int i=0;i<n && g_nSpread<SPREAD_MAX;i++){ if(!loc[i]) continue;
+    int first=1; for(int j=0;j<i;j++) if(loc[j]==loc[i]){ first=0; break; } if(!first) continue;
+    int cnt=0; for(int j=i;j<n;j++) if(loc[j]==loc[i]) cnt++;
+    if(cnt<2) continue; groups++;
+    int k=0; for(int j=i;j<n && g_nSpread<SPREAD_MAX;j++) if(loc[j]==loc[i]){
+      g_spread[g_nSpread].ev=*(int*)(arr[j]+0x18); g_spread[g_nSpread].loc=loc[i]; g_spread[g_nSpread].k=(signed char)(k<120?k:120); g_nSpread++; k++; } }
+  char b[128]; wsprintfA(b,"[spread] %d start points shared by several events (%d events), spaced %d m apart",groups,g_nSpread,(int)g_spreadStep); logf_(b);
+}
+static void installSpreadHooks(void){
+  static const BYTE kEL[6]={0x8B,0x91,0x1C,0x01,0x00,0x00}, kPS[7]={0x51,0x53,0x55,0x8B,0x6C,0x24,0x10};
+  BYTE* a=(BYTE*)0x006E56F0; BYTE* b=(BYTE*)0x0053C020;
+  for(int i=0;i<6;i++) if(a[i]!=kEL[i]){ logf_("[spread] event location lookup not found - start points not spread"); return; }
+  for(int i=0;i<7;i++) if(b[i]!=kPS[i]){ logf_("[spread] location lookup not found - start points not spread"); return; }
+  g_origPos=(PosFn2)hook(b,7,(void*)HookPos);
+  g_origEvLoc=(EvLocFn2)hook(a,6,(void*)HookEvLoc);
 }
 static int evCacheSync(BYTE* lk,BYTE** arr,int n){
   if(g_evCap<n){ int cap=n+64; BYTE* m=(BYTE*)VirtualAlloc(0,cap*(sizeof(EvPos)+8),0x3000,0x04); if(!m) return 0;
     g_ev=(EvPos*)m; g_evDist=(float*)(m+cap*sizeof(EvPos)); g_evIdx=(int*)(m+cap*(sizeof(EvPos)+4)); g_evCap=cap; g_evArr=0; }
+  buildSpread(lk,arr,n);
   if(arr!=g_evArr || n!=g_evN){ for(int i=0;i<n;i++){ g_ev[i].ok=0; g_ev[i].placed=0; g_ev[i].skipped=0; g_ev[i].id=0; }
     g_evArr=arr; g_evN=n; }
   void* posMgr=*(void**)0x010EDAF0;
@@ -694,7 +749,6 @@ static int evCacheSync(BYTE* lk,BYTE** arr,int n){
     int out[2]={0,0}; ((EvLocFn)0x006E56F0)(lk,0,out,id);
     float* p=((PosFn)0x0053C020)(posMgr,0,out[0]); if(!p) continue;
     e->p[0]=p[0]; e->p[1]=p[1]; e->p[2]=p[2]; e->ok=1; }
-  logOverlaps(lk,arr,n);
   return 1;
 }
 static float evDist2(int i,const float* pp){ EvPos* e=&g_ev[i]; if(!e->ok) return 3.0e38f;
@@ -833,6 +887,7 @@ static void installEvents(void){
   installEventFixes();
   installViewHooks();
   installStatsHook();
+  if(g_spreadOn) installSpreadHooks();
   installMarkerHooks();
 }
 
@@ -916,13 +971,15 @@ static DWORD __stdcall worker(void* x){
   g_allEvents=GetPrivateProfileIntA("Settings","AllEventsForAllCars",1,ini);
   g_newFlagFix=GetPrivateProfileIntA("Settings","FixNewEventsFlag",1,ini);
   g_profile=GetPrivateProfileIntA("Settings","Profile",0,ini);
+  g_spreadOn=GetPrivateProfileIntA("Settings","SpreadSharedStarts",1,ini);
+  g_spreadStep=(float)GetPrivateProfileIntA("Settings","SpreadDistance",10,ini);
   if(g_logOn) g_log=CreateFileA(lg,0x40000000,1,0,2,0x80,0);
   if(g_logOn) AddVectoredExceptionHandler(1,CrashLog);
   long long t; QueryPerformanceCounter(&t); g_rng^=(unsigned)t^(unsigned)(t>>32)^GetTickCount(); if(!g_rng)g_rng=1;
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 1). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 2). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
