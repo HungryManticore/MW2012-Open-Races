@@ -708,16 +708,40 @@ static int locForward(const float* f,float* fx,float* fz){
     *fx=f[5]*inv; *fz=f[7]*inv; return 1; }
   return 0;
 }
-static float* __fastcall HookPos(void* mgr,void* edx,int id){
-  float* p=g_origPos(mgr,edx,id);
-  if(!g_ctxArmed) return p;
-  g_ctxArmed=0;
-  int i=g_ctxIdx; if(!p || id!=g_ctxLoc || i<0 || i>=g_nSpread) return p;
+static float* spreadCopy(int i,float* p){
   float fx,fz; if(!locForward(p,&fx,&fz)) return p;
   int k=g_spread[i].k; float d=g_spreadStep*(float)((k+1)/2)*((k&1)?1.0f:-1.0f);
   float* c=g_spreadBuf[i]; for(int j=0;j<12;j++) c[j]=p[j];
   c[0]+=fx*d; c[2]+=fz*d;
   return c;
+}
+static float* __fastcall HookPos(void* mgr,void* edx,int id){
+  float* p=g_origPos(mgr,edx,id);
+  if(!g_ctxArmed) return p;
+  g_ctxArmed=0;
+  int i=g_ctxIdx; if(!p || id!=g_ctxLoc || i<0 || i>=g_nSpread) return p;
+  return spreadCopy(i,p);
+}
+/* The marker slots (20 x 0x10 at +0x4C: event id, location id, ...) are read back by two per-frame checks
+   that look the location id up directly, without the event: 0x74AB90 picks the nearest slot (the event
+   Z+A starts) and 0x74AD50 tests the start radius. Both have the slot in edi; the stub below hands its
+   event id along so the event's own start point is used. */
+float* __cdecl slotPos(void* mgr,int loc,int ev){
+  float* p=g_origPos(mgr,0,loc);
+  if(!p || !g_nSpread) return p;
+  int i=spreadFind(ev); if(i<0 || !g_spread[i].k || g_spread[i].loc!=loc) return p;
+  return spreadCopy(i,p);
+}
+void SlotPosStub(void);
+__asm__(".globl _SlotPosStub\n_SlotPosStub:\n"
+  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPos\n  addl $12,%esp\n  ret $4\n");
+static void installSlotPos(void){
+  static const unsigned site[2]={0x0074AC56,0x0074ADEB};
+  for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k];
+    if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x0053C020u){ logf_("[spread] marker slot check not found - Z+A may pick the wrong event"); return; } }
+  for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k]; DWORD old;
+    VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)SlotPosStub-(int)(c+5);
+    VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5); }
 }
 /* Group the events by location id once per event list. */
 static void buildSpread(BYTE* lk,BYTE** arr,int n){
@@ -741,6 +765,7 @@ static void installSpreadHooks(void){
   for(int i=0;i<7;i++) if(b[i]!=kPS[i]){ logf_("[spread] location lookup not found - start points not spread"); return; }
   g_origPos=(PosFn2)hook(b,7,(void*)HookPos);
   g_origEvLoc=(EvLocFn2)hook(a,6,(void*)HookEvLoc);
+  installSlotPos();
 }
 static int evCacheSync(BYTE* lk,BYTE** arr,int n){
   if(g_evCap<n){ int cap=n+64; BYTE* m=(BYTE*)VirtualAlloc(0,cap*(sizeof(EvPos)+8),0x3000,0x04); if(!m) return 0;
@@ -986,7 +1011,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 3). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 4). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
