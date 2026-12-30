@@ -758,10 +758,8 @@ static void installSlotPos(void){
 /* Group the events by location id once per event list. */
 static void buildSpread(BYTE* lk,BYTE** arr,int n){
   if(!g_spreadOn || !g_origEvLoc || (arr==g_spreadArr && n==g_spreadN)) return;
-  /* Only events with a car list can be shown and started; the rest (online and other hidden events) stay on
-     the shared spot and do not take a place in the line. The car-list table is loaded with the events. */
-  int nt; BYTE* t=eventTable(&nt); if(!t) return;            /* not loaded yet: try again on the next lookup */
-  BYTE** recs=*(BYTE***)(t+0x10);
+  /* Grouped at the very first lookup, before the game creates any start zone (zones keep the position they
+     get first). Every event in a group gets a place, ordered by event id so the result never changes. */
   g_spreadArr=arr; g_spreadN=n; g_nSpread=0;
   static int loc[1024]; if(n>1024) n=1024;
   for(int i=0;i<n;i++){ int out[2]={0,0}; g_origEvLoc(lk,0,out,*(int*)(arr[i]+0x18)); loc[i]=out[0]; }
@@ -775,8 +773,6 @@ static void buildSpread(BYTE* lk,BYTE** arr,int n){
        get the same spot. */
     int ids[128], m=0;
     for(int j=i;j<n && m<128;j++) if(loc[j]==loc[i]){
-      int key=*(int*)(arr[j]+0x5C), has=0; for(int r=0;r<nt;r++) if(*(int*)(recs[r]+0xC)==key){ has=1; break; }
-      if(!has) continue;
       int id=*(int*)(arr[j]+0x18), q=m++;
       while(q>0 && ids[q-1]>id){ ids[q]=ids[q-1]; q--; } ids[q]=id; }
     if(m<2) continue;
@@ -1052,7 +1048,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 9). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 10). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
