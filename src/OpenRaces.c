@@ -662,6 +662,25 @@ static BYTE* eventData(BYTE* root,BYTE** lkOut){
   unsigned h=*(unsigned*)(lk+0x11C), off=*(unsigned*)(lk+0x120);
   *lkOut=lk; return (BYTE*)(*(unsigned*)(h+0x28)+off);
 }
+/* Diagnostic: list events whose start points (almost) coincide, with their location ids and raw location data. */
+static int g_overlapLogged=0;
+static void logOverlaps(BYTE* lk,BYTE** arr,int n){
+  if(g_overlapLogged) return;
+  { int ok=0; for(int i=0;i<n;i++) ok+=g_ev[i].ok; if(ok<n*9/10) return; }   /* positions not all known yet */
+  g_overlapLogged=1;
+  void* posMgr=*(void**)0x010EDAF0; if(!posMgr) return;
+  char b[700]; int pairs=0;
+  for(int i=0;i<n;i++) for(int j=i+1;j<n;j++){
+    EvPos* a=&g_ev[i]; EvPos* c=&g_ev[j]; if(!a->ok||!c->ok) continue;
+    float dx=a->p[0]-c->p[0], dy=a->p[1]-c->p[1], dz=a->p[2]-c->p[2]; if(dx*dx+dy*dy+dz*dz>25.0f) continue;
+    pairs++; if(pairs>12) continue;
+    for(int k=0;k<2;k++){ int idx=k?j:i; int id=*(int*)(arr[idx]+0x18); int out[2]={0,0};
+      ((EvLocFn)0x006E56F0)(lk,0,out,id); float* p=((PosFn)0x0053C020)(posMgr,0,out[0]);
+      int o=wsprintfA(b,"[overlap %d%c] event %d (rec %08X) location %d at %08X:",pairs,k?'b':'a',id,(unsigned)arr[idx],out[0],(unsigned)p);
+      for(int f=0;f<12 && p;f++){ int v=(int)(p[f]*100.0f); o+=wsprintfA(b+o," %s%d.%02d",v<0?"-":"",(v<0?-v:v)/100,(v<0?-v:v)%100); }
+      logf_(b); } }
+  wsprintfA(b,"[overlap] %d pairs of events start within 5 m of each other (of %d events)",pairs,n); logf_(b);
+}
 static int evCacheSync(BYTE* lk,BYTE** arr,int n){
   if(g_evCap<n){ int cap=n+64; BYTE* m=(BYTE*)VirtualAlloc(0,cap*(sizeof(EvPos)+8),0x3000,0x04); if(!m) return 0;
     g_ev=(EvPos*)m; g_evDist=(float*)(m+cap*sizeof(EvPos)); g_evIdx=(int*)(m+cap*(sizeof(EvPos)+4)); g_evCap=cap; g_evArr=0; }
@@ -675,6 +694,7 @@ static int evCacheSync(BYTE* lk,BYTE** arr,int n){
     int out[2]={0,0}; ((EvLocFn)0x006E56F0)(lk,0,out,id);
     float* p=((PosFn)0x0053C020)(posMgr,0,out[0]); if(!p) continue;
     e->p[0]=p[0]; e->p[1]=p[1]; e->p[2]=p[2]; e->ok=1; }
+  logOverlaps(lk,arr,n);
   return 1;
 }
 static float evDist2(int i,const float* pp){ EvPos* e=&g_ev[i]; if(!e->ok) return 3.0e38f;
@@ -902,7 +922,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.3). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 1). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
