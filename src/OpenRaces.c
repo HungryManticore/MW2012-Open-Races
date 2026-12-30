@@ -662,9 +662,146 @@ static BYTE* eventData(BYTE* root,BYTE** lkOut){
   unsigned h=*(unsigned*)(lk+0x11C), off=*(unsigned*)(lk+0x120);
   *lkOut=lk; return (BYTE*)(*(unsigned*)(h+0x28)+off);
 }
+/* ---- Events that share a start point ----
+   The game reuses one location record for several events meant for different cars, so with every event
+   open they stack on the same spot. Each event in such a group gets its own start point, moved along the
+   road (the location's facing direction) by SPREAD_STEP metres per event: 0, +s, -s, +2s, ...
+   How: the game looks an event's location up with 0x6E56F0 (event -> location id) and then turns the id
+   into a position with 0x53C020. When 0x6E56F0 answers for a spread event, the next 0x53C020 call for that
+   id returns a shifted copy of the location record instead of the shared one. */
+#define SPREAD_MAX 512
+typedef int* (__fastcall *EvLocFn2)(void*,void*,int*,int);
+typedef float* (__fastcall *PosFn2)(void*,void*,int);
+static EvLocFn2 g_origEvLoc; static PosFn2 g_origPos;
+static int g_spreadOn=1; static float g_spreadStep=15.0f;
+static struct { int ev, loc; signed char k; } g_spread[SPREAD_MAX]; static int g_nSpread=0;
+static float g_spreadBuf[SPREAD_MAX][12];
+static volatile int g_ctxArmed=0, g_ctxLoc=0, g_ctxIdx=-1;
+static void buildSpread(BYTE* lk,BYTE** arr,int n);
+static BYTE** g_spreadArr=0; static int g_spreadN=0;
+static int spreadFind(int ev){ for(int i=0;i<g_nSpread;i++) if(g_spread[i].ev==ev) return i; return -1; }
+static int* __fastcall HookEvLoc(void* lk,void* edx,int* out,int ev){
+  /* Group the events the first time the game asks for any event's location (and again if the list changes):
+     the game caches start-zone positions when it creates them, often before any marker is built. */
+  if(g_spreadOn && lk){ BYTE* h=*(BYTE**)((BYTE*)lk+0x11C);
+    if(h){ BYTE* data=*(BYTE**)(h+0x28)+*(unsigned*)((BYTE*)lk+0x120);
+      BYTE** arr=*(BYTE***)(data+0x10); int n=*(unsigned short*)(data+0x14);
+      if(arr && arr!=g_sortBuf && n>0 && n<=1024 && (arr!=g_spreadArr || n!=g_spreadN)) buildSpread((BYTE*)lk,arr,n); } }   /* not our sorted copy */
+  int* r=g_origEvLoc(lk,edx,out,ev);
+  g_ctxArmed=0;
+  if(g_nSpread && out && out[0]){ int i=spreadFind(ev);
+    if(i>=0 && g_spread[i].k && g_spread[i].loc==out[0]){ g_ctxLoc=out[0]; g_ctxIdx=i; g_ctxArmed=1;
+    } }
+  return r;
+}
+/* Facing direction of a location record, in the ground plane; 0 if the layout is not recognised.
+   Both location layouts hold a rotation about the up axis (a quaternion (0,y,0,w)) after the position:
+   the 48-byte kind at float 5, the other kind at float 4. The game's forward axis is +X. */
+static int quatYaw(const float* q,float* y,float* w){
+  float n=q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3];
+  if(n<0.98f || n>1.02f || q[0]<-0.05f || q[0]>0.05f || q[2]<-0.05f || q[2]>0.05f) return 0;
+  *y=q[1]; *w=q[3]; return 1;
+}
+static int locForward(const float* f,float* fx,float* fz){
+  float y,w;
+  if(!quatYaw(f+5,&y,&w) && !quatYaw(f+4,&y,&w)) return 0;
+  *fx=1.0f-2.0f*y*y; *fz=-2.0f*w*y; return 1;
+}
+static float* spreadCopy(int i,float* p){
+  float fx,fz; if(!locForward(p,&fx,&fz)) return p;
+  int k=g_spread[i].k; float d=g_spreadStep*(float)((k+1)/2)*((k&1)?1.0f:-1.0f);
+  float* c=g_spreadBuf[i]; for(int j=0;j<12;j++) c[j]=p[j];
+  c[0]+=fx*d; c[2]+=fz*d;
+  return c;
+}
+static float* __fastcall HookPos(void* mgr,void* edx,int id){
+  float* p=g_origPos(mgr,edx,id);
+  if(!g_ctxArmed) return p;
+  g_ctxArmed=0;
+  int i=g_ctxIdx; if(!p || id!=g_ctxLoc || i<0 || i>=g_nSpread) return p;
+  return spreadCopy(i,p);
+}
+/* The marker slots (20 x 0x10 at +0x4C: event id, location id, ...) are read back by two per-frame checks
+   that look the location id up directly, without the event: 0x74AB90 picks the nearest slot (the event
+   Z+A starts) and 0x74AD50 tests the start radius. Both have the slot in edi; the stub below hands its
+   event id along so the event's own start point is used. */
+float* __cdecl slotPos(void* mgr,int loc,int ev){
+  float* p=g_origPos(mgr,0,loc);
+  if(!p || !g_nSpread) return p;
+  int i=spreadFind(ev); if(i<0 || !g_spread[i].k || g_spread[i].loc!=loc) return p;
+  return spreadCopy(i,p);
+}
+/* The start-radius check (0x74AD50) takes the first slot whose radius the player is in, not the nearest,
+   and its radius is wider than the spacing. Within a shared spot, only the event nearest the player
+   answers with its real position; the others answer "far away" and fail the radius check. */
+static float g_far[12]={1.0e7f,0,1.0e7f,0,0,0,0,0,0,0,0,0};
+static BYTE* g_mkRoot=0;
+float* __cdecl slotPosR(void* mgr,int loc,int ev){
+  float* p=g_origPos(mgr,0,loc);
+  if(!p || !g_nSpread) return p;
+  int i=spreadFind(ev); if(i<0 || g_spread[i].loc!=loc) return p;
+  float* mine=g_spread[i].k?spreadCopy(i,p):p;
+  float* pp=g_mkRoot?playerPos(g_mkRoot):0; if(!pp) return mine;
+  float dx=mine[0]-pp[0], dz=mine[2]-pp[2], dm=dx*dx+dz*dz;
+  for(int j=0;j<g_nSpread;j++){ if(j==i || g_spread[j].loc!=loc) continue;
+    float q0=p[0], q2=p[2];
+    if(g_spread[j].k){ float fx,fz; if(locForward(p,&fx,&fz)){ int k=g_spread[j].k; float d=g_spreadStep*(float)((k+1)/2)*((k&1)?1.0f:-1.0f); q0+=fx*d; q2+=fz*d; } }
+    float ex=q0-pp[0], ez=q2-pp[2];
+    if(ex*ex+ez*ez < dm) return g_far; }                     /* another event of this spot is nearer */
+  return mine;
+}
+void SlotPosStub(void); void SlotPosRStub(void);
+__asm__(".globl _SlotPosStub\n_SlotPosStub:\n"
+  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPos\n  addl $12,%esp\n  ret $4\n"
+  ".globl _SlotPosRStub\n_SlotPosRStub:\n"
+  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPosR\n  addl $12,%esp\n  ret $4\n");
+static void installSlotPos(void){
+  static const unsigned site[2]={0x0074AC56,0x0074ADEB};
+  for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k];
+    if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x0053C020u){ logf_("[spread] marker slot check not found - Z+A may pick the wrong event"); return; } }
+  for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k]; DWORD old;
+    VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)(k?(void*)SlotPosRStub:(void*)SlotPosStub)-(int)(c+5);
+    VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5); }
+}
+/* Group the events by location id once per event list. */
+static void buildSpread(BYTE* lk,BYTE** arr,int n){
+  if(!g_spreadOn || !g_origEvLoc || (arr==g_spreadArr && n==g_spreadN)) return;
+  /* Grouped at the very first lookup, before the game creates any start zone (zones keep the position they
+     get first). Every event in a group gets a place, ordered by event id so the result never changes. */
+  g_spreadArr=arr; g_spreadN=n; g_nSpread=0;
+  static int loc[1024]; if(n>1024) n=1024;
+  for(int i=0;i<n;i++){ int out[2]={0,0}; g_origEvLoc(lk,0,out,*(int*)(arr[i]+0x18)); loc[i]=out[0]; }
+  int groups=0;
+  for(int i=0;i<n && g_nSpread<SPREAD_MAX;i++){ if(!loc[i]) continue;
+    int first=1; for(int j=0;j<i;j++) if(loc[j]==loc[i]){ first=0; break; } if(!first) continue;
+    int cnt=0; for(int j=i;j<n;j++) if(loc[j]==loc[i]) cnt++;
+    if(cnt<2) continue;
+    /* Members ordered by event id, not by list position: the game rebuilds the list in a different order
+       after a reload, and the start triggers keep the position they got first, so an event must always
+       get the same spot. */
+    int ids[128], m=0;
+    for(int j=i;j<n && m<128;j++) if(loc[j]==loc[i]){
+      int id=*(int*)(arr[j]+0x18), q=m++;
+      while(q>0 && ids[q-1]>id){ ids[q]=ids[q-1]; q--; } ids[q]=id; }
+    if(m<2) continue;
+    for(int k=0;k<m && g_nSpread<SPREAD_MAX;k++){
+      g_spread[g_nSpread].ev=ids[k]; g_spread[g_nSpread].loc=loc[i]; g_spread[g_nSpread].k=(signed char)(k<120?k:120); g_nSpread++; }
+    groups++; }
+  char b[128]; wsprintfA(b,"[spread] %d start points shared by several events (%d events), spaced %d m apart",groups,g_nSpread,(int)g_spreadStep); logf_(b);
+}
+static void installSpreadHooks(void){
+  static const BYTE kEL[6]={0x8B,0x91,0x1C,0x01,0x00,0x00}, kPS[7]={0x51,0x53,0x55,0x8B,0x6C,0x24,0x10};
+  BYTE* a=(BYTE*)0x006E56F0; BYTE* b=(BYTE*)0x0053C020;
+  for(int i=0;i<6;i++) if(a[i]!=kEL[i]){ logf_("[spread] event location lookup not found - start points not spread"); return; }
+  for(int i=0;i<7;i++) if(b[i]!=kPS[i]){ logf_("[spread] location lookup not found - start points not spread"); return; }
+  g_origPos=(PosFn2)hook(b,7,(void*)HookPos);
+  g_origEvLoc=(EvLocFn2)hook(a,6,(void*)HookEvLoc);
+  installSlotPos();
+}
 static int evCacheSync(BYTE* lk,BYTE** arr,int n){
   if(g_evCap<n){ int cap=n+64; BYTE* m=(BYTE*)VirtualAlloc(0,cap*(sizeof(EvPos)+8),0x3000,0x04); if(!m) return 0;
     g_ev=(EvPos*)m; g_evDist=(float*)(m+cap*sizeof(EvPos)); g_evIdx=(int*)(m+cap*(sizeof(EvPos)+4)); g_evCap=cap; g_evArr=0; }
+  buildSpread(lk,arr,n);
   if(arr!=g_evArr || n!=g_evN){ for(int i=0;i<n;i++){ g_ev[i].ok=0; g_ev[i].placed=0; g_ev[i].skipped=0; g_ev[i].id=0; }
     g_evArr=arr; g_evN=n; }
   void* posMgr=*(void**)0x010EDAF0;
@@ -736,7 +873,7 @@ static int markersStale(BYTE* me,BYTE* root,const float* pp){
 }
 static int __fastcall HookMarkerUpdate(BYTE* me,void* edx){
   long long t0=pnow();
-  if(g_allEvents){ BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
+  if(g_allEvents){ BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0; g_mkRoot=root;
     if(pp){ float dx=pp[0]-g_lastCenter[0], dy=pp[1]-g_lastCenter[1], dz=pp[2]-g_lastCenter[2];
       if(!g_haveCenter || dx*dx+dy*dy+dz*dz > CHECK_DIST*CHECK_DIST){
         g_lastCenter[0]=pp[0]; g_lastCenter[1]=pp[1]; g_lastCenter[2]=pp[2];
@@ -813,6 +950,7 @@ static void installEvents(void){
   installEventFixes();
   installViewHooks();
   installStatsHook();
+  if(g_spreadOn) installSpreadHooks();
   installMarkerHooks();
 }
 
@@ -896,13 +1034,15 @@ static DWORD __stdcall worker(void* x){
   g_allEvents=GetPrivateProfileIntA("Settings","AllEventsForAllCars",1,ini);
   g_newFlagFix=GetPrivateProfileIntA("Settings","FixNewEventsFlag",1,ini);
   g_profile=GetPrivateProfileIntA("Settings","Profile",0,ini);
+  g_spreadOn=GetPrivateProfileIntA("Settings","SpreadSharedStarts",1,ini);
+  g_spreadStep=(float)GetPrivateProfileIntA("Settings","SpreadDistance",15,ini);
   if(g_logOn) g_log=CreateFileA(lg,0x40000000,1,0,2,0x80,0);
   if(g_logOn) AddVectoredExceptionHandler(1,CrashLog);
   long long t; QueryPerformanceCounter(&t); g_rng^=(unsigned)t^(unsigned)(t>>32)^GetTickCount(); if(!g_rng)g_rng=1;
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.3). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
