@@ -143,7 +143,16 @@ static void refreshRecord(BYTE* rec,void* game){
 }
 static void* volatile g_game=0;
 static void premap_(int* idp,BYTE* rec,void* game);
-void __cdecl premap(int* idp,BYTE* rec,void* game){ long long t=pnow(); premap_(idp,rec,game); padd(P_PREMAP,t); }
+/* Diagnostic: once per race setup, log the game's return addresses on the stack (how the race was launched). */
+static DWORD g_lastChain=0;
+static void logChain(void){
+  DWORD now=GetTickCount(); if(now-g_lastChain<5000) return; g_lastChain=now;
+  unsigned esp=(unsigned)__builtin_frame_address(0); char b[900]; int o=wsprintfA(b,"[launch] call chain:"); int k=0;
+  for(unsigned q=esp;q<esp+0x3000 && k<48;q+=4){ if((q&0xFFF)==0 && !readable((void*)q)) break;
+    unsigned v=*(unsigned*)q; if(v>0x401000 && v<0xF82000){ o+=wsprintfA(b+o," %X",v); k++; } }
+  logf_(b);
+}
+void __cdecl premap(int* idp,BYTE* rec,void* game){ long long t=pnow(); logChain(); premap_(idp,rec,game); padd(P_PREMAP,t); }
 static void premap_(int* idp,BYTE* rec,void* game){
   if(game) g_game=game;
   if(!idp) return;
@@ -1011,7 +1020,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 4). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 5). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
