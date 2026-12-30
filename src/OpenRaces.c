@@ -744,15 +744,36 @@ float* __cdecl slotPos(void* mgr,int loc,int ev){
   int i=spreadFind(ev); if(i<0 || !g_spread[i].k || g_spread[i].loc!=loc) return p;
   return spreadCopy(i,p);
 }
-void SlotPosStub(void);
+/* The start-radius check (0x74AD50) takes the first slot whose radius the player is in, not the nearest,
+   and its radius is wider than the spacing. Within a shared spot, only the event nearest the player
+   answers with its real position; the others answer "far away" and fail the radius check. */
+static float g_far[12]={1.0e7f,0,1.0e7f,0,0,0,0,0,0,0,0,0};
+static BYTE* g_mkRoot=0;
+float* __cdecl slotPosR(void* mgr,int loc,int ev){
+  float* p=g_origPos(mgr,0,loc);
+  if(!p || !g_nSpread) return p;
+  int i=spreadFind(ev); if(i<0 || g_spread[i].loc!=loc) return p;
+  float* mine=g_spread[i].k?spreadCopy(i,p):p;
+  float* pp=g_mkRoot?playerPos(g_mkRoot):0; if(!pp) return mine;
+  float dx=mine[0]-pp[0], dz=mine[2]-pp[2], dm=dx*dx+dz*dz;
+  for(int j=0;j<g_nSpread;j++){ if(j==i || g_spread[j].loc!=loc) continue;
+    float q0=p[0], q2=p[2];
+    if(g_spread[j].k){ float fx,fz; if(locForward(p,&fx,&fz)){ int k=g_spread[j].k; float d=g_spreadStep*(float)((k+1)/2)*((k&1)?1.0f:-1.0f); q0+=fx*d; q2+=fz*d; } }
+    float ex=q0-pp[0], ez=q2-pp[2];
+    if(ex*ex+ez*ez < dm) return g_far; }                     /* another event of this spot is nearer */
+  return mine;
+}
+void SlotPosStub(void); void SlotPosRStub(void);
 __asm__(".globl _SlotPosStub\n_SlotPosStub:\n"
-  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPos\n  addl $12,%esp\n  ret $4\n");
+  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPos\n  addl $12,%esp\n  ret $4\n"
+  ".globl _SlotPosRStub\n_SlotPosRStub:\n"
+  "  movl (%edi),%eax\n  pushl %eax\n  pushl 8(%esp)\n  pushl %ecx\n  call _slotPosR\n  addl $12,%esp\n  ret $4\n");
 static void installSlotPos(void){
   static const unsigned site[2]={0x0074AC56,0x0074ADEB};
   for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k];
     if(c[0]!=0xE8 || (unsigned)(c+5+*(int*)(c+1))!=0x0053C020u){ logf_("[spread] marker slot check not found - Z+A may pick the wrong event"); return; } }
   for(int k=0;k<2;k++){ BYTE* c=(BYTE*)site[k]; DWORD old;
-    VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)SlotPosStub-(int)(c+5);
+    VirtualProtect(c,5,0x40,&old); *(int*)(c+1)=(int)(BYTE*)(k?(void*)SlotPosRStub:(void*)SlotPosStub)-(int)(c+5);
     VirtualProtect(c,5,old,&old); FlushInstructionCache(GetCurrentProcess(),c,5); }
 }
 /* Group the events by location id once per event list. */
@@ -879,7 +900,7 @@ static int markersStale(BYTE* me,BYTE* root,const float* pp){
 }
 static int __fastcall HookMarkerUpdate(BYTE* me,void* edx){
   long long t0=pnow();
-  if(g_allEvents){ BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0;
+  if(g_allEvents){ BYTE* root=rootFromMarkers(me); float* pp=root?playerPos(root):0; g_mkRoot=root;
     if(pp){ float dx=pp[0]-g_lastCenter[0], dy=pp[1]-g_lastCenter[1], dz=pp[2]-g_lastCenter[2];
       if(!g_haveCenter || dx*dx+dy*dy+dz*dz > CHECK_DIST*CHECK_DIST){
         g_lastCenter[0]=pp[0]; g_lastCenter[1]=pp[1]; g_lastCenter[2]=pp[2];
@@ -1048,7 +1069,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 10). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 11). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
