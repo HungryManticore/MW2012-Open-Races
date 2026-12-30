@@ -763,8 +763,14 @@ static void buildSpread(BYTE* lk,BYTE** arr,int n){
     int first=1; for(int j=0;j<i;j++) if(loc[j]==loc[i]){ first=0; break; } if(!first) continue;
     int cnt=0; for(int j=i;j<n;j++) if(loc[j]==loc[i]) cnt++;
     if(cnt<2) continue; groups++;
-    int k=0; for(int j=i;j<n && g_nSpread<SPREAD_MAX;j++) if(loc[j]==loc[i]){
-      g_spread[g_nSpread].ev=*(int*)(arr[j]+0x18); g_spread[g_nSpread].loc=loc[i]; g_spread[g_nSpread].k=(signed char)(k<120?k:120); g_nSpread++; k++; } }
+    /* Members ordered by event id, not by list position: the game rebuilds the list in a different order
+       after a reload, and the start triggers keep the position they got first, so an event must always
+       get the same spot. */
+    int ids[128], m=0;
+    for(int j=i;j<n && m<128;j++) if(loc[j]==loc[i]){ int id=*(int*)(arr[j]+0x18), q=m++;
+      while(q>0 && ids[q-1]>id){ ids[q]=ids[q-1]; q--; } ids[q]=id; }
+    for(int k=0;k<m && g_nSpread<SPREAD_MAX;k++){
+      g_spread[g_nSpread].ev=ids[k]; g_spread[g_nSpread].loc=loc[i]; g_spread[g_nSpread].k=(signed char)(k<120?k:120); g_nSpread++; } }
   char b[128]; wsprintfA(b,"[spread] %d start points shared by several events (%d events), spaced %d m apart",groups,g_nSpread,(int)g_spreadStep); logf_(b);
 }
 static void installSpreadHooks(void){
@@ -1020,7 +1026,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 5). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 6). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
