@@ -707,16 +707,18 @@ static int* __fastcall HookEvLoc(void* lk,void* edx,int* out,int ev){
         if(k==g_nSpreadRet){ g_spreadRet[g_nSpreadRet++]=ret; char b[96]; wsprintfA(b,"[spread] start point read by game code at %08X",ret); logf_(b); } } } }
   return r;
 }
-/* facing direction of a location record, in the ground plane; 0 if the layout is not recognised */
+/* Facing direction of a location record, in the ground plane; 0 if the layout is not recognised.
+   Both location layouts hold a rotation about the up axis (a quaternion (0,y,0,w)) after the position:
+   the 48-byte kind at float 5, the other kind at float 4. The game's forward axis is +X. */
+static int quatYaw(const float* q,float* y,float* w){
+  float n=q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3];
+  if(n<0.98f || n>1.02f || q[0]<-0.05f || q[0]>0.05f || q[2]<-0.05f || q[2]>0.05f) return 0;
+  *y=q[1]; *w=q[3]; return 1;
+}
 static int locForward(const float* f,float* fx,float* fz){
-  float q=f[5]*f[5]+f[6]*f[6]+f[7]*f[7]+f[8]*f[8];
-  if(q>0.98f && q<1.02f && f[5]>-0.05f && f[5]<0.05f && f[7]>-0.05f && f[7]<0.05f){       /* quaternion (0,y,0,w): rotation about the up axis */
-    float y=f[6], w=f[8]; *fx=1.0f-2.0f*y*y; *fz=-2.0f*w*y; return 1; }   /* the game's forward is +X */
-  float d=f[5]*f[5]+f[6]*f[6]+f[7]*f[7];
-  if(d>0.98f && d<1.02f){ float l=f[5]*f[5]+f[7]*f[7]; if(l<0.5f) return 0;   /* direction vector */
-    float inv=1.0f; { float x=l; float g=1.0f; for(int it=0;it<6;it++) g=0.5f*(g+x/g); inv=1.0f/g; }
-    *fx=f[5]*inv; *fz=f[7]*inv; return 1; }
-  return 0;
+  float y,w;
+  if(!quatYaw(f+5,&y,&w) && !quatYaw(f+4,&y,&w)) return 0;
+  *fx=1.0f-2.0f*y*y; *fz=-2.0f*w*y; return 1;
 }
 static float* spreadCopy(int i,float* p){
   float fx,fz; if(!locForward(p,&fx,&fz)) return p;
@@ -1050,7 +1052,7 @@ static DWORD __stdcall worker(void* x){
   logf_("OpenRaces - waiting for game code to unpack...");
   /* NFS13.exe is decrypted by its DRM stub after DLLs load, so wait for the real bytes. */
   for(int i=0;i<12000;i++){
-    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 8). %d cars in the class table.",NCARS); logf_(b);
+    if(install()){ wsprintfA(b,"Hooks installed (v1.3.4 test 9). %d cars in the class table.",NCARS); logf_(b);
       /* keep the event table opened up (it is patched once loaded, and again if the game reloads it) */
       g_t0=GetTickCount();
       /* Re-check the event table every 0.3 s until it is patched, then every 2 s (the game only reloads it on loading screens). */
